@@ -1,11 +1,11 @@
-# LEAD planning and perception inputs (PR #10 5fce121 data contract + Cascaded Route Flow Matching).
+# LEAD planning and perception inputs (PR #10 5fce121 data contract + Joint Coupled Flow Matching).
 # Set profile.lead_route_mode=regression to reproduce PR #10's deterministic route regression head.
 name: lead
 frame: lidar    # Sparse4D: x right, y forward. Planning uses native LEAD (forward, right).
 prompt_style: lead_pr10
 lead_route_mode: flow_matching
-lead_route_cond_noise_std: 0.05
 lead_route_consistency_weight: 0.1
+lead_inference_seed: 0
 cameras: [front_left, front, front_right]
 view_tokens: ["<FRONT_LEFT_VIEW>", "<FRONT_VIEW>", "<FRONT_RIGHT_VIEW>"]
 image_hw: [384, 384]

@@ -39,7 +39,7 @@ from .utils import (
     create_sinusoidal_pos_embedding,
 )
 from .modules import OccLatentDecoder, DenseDepthNet
-from .lead_pr10_planning import LeadPR10Planning, N_FLOW_ROUTE_COND, N_ROUTE, N_STABLE, N_STATUS
+from .lead_pr10_planning import LeadPR10Planning, N_FLOW_STABLE, N_ROUTE, N_STABLE, N_STATUS
 
 
 from unidrivevla.models.losses.collision_loss import CollisionLoss
@@ -209,10 +209,11 @@ class QwenVL3APlanningHead(LeadPR10Planning, nn.Module):
         shared_runtime=None,
         hf_attn_impl: Literal["sdpa", "eager", "flash_attention_2"] = "flash_attention_2",
         lead_route_mode: str = "regression",
-        lead_route_delta_mean: Optional[List] = None,
-        lead_route_delta_std: Optional[List] = None,
-        lead_route_cond_noise_std: float = 0.05,
+        lead_route_arc_lengths: Optional[List[float]] = None,
+        lead_route_angle_mean: Optional[List[float]] = None,
+        lead_route_angle_std: Optional[List[float]] = None,
         lead_route_consistency_weight: float = 0.1,
+        lead_inference_seed: Optional[int] = 0,
         **kwargs,
     ):
         """view_tokens name the cameras in the order `img` stacks them; command_prompts are the prompt texts of the
@@ -240,10 +241,11 @@ class QwenVL3APlanningHead(LeadPR10Planning, nn.Module):
         self.lead_pr10 = prompt_style == "lead_pr10"
         self.lead_route_mode = lead_route_mode
         self.lead_route_flow = bool(self.lead_pr10 and lead_route_mode == "flow_matching")
-        self.lead_route_delta_mean = lead_route_delta_mean
-        self.lead_route_delta_std = lead_route_delta_std
-        self.lead_route_cond_noise_std = float(lead_route_cond_noise_std)
+        self.lead_route_arc_lengths = lead_route_arc_lengths
+        self.lead_route_angle_mean = lead_route_angle_mean
+        self.lead_route_angle_std = lead_route_angle_std
         self.lead_route_consistency_weight = float(lead_route_consistency_weight)
+        self.lead_inference_seed = None if lead_inference_seed is None else int(lead_inference_seed)
         if self.lead_route_flow and (attn_implementation == "flex" or official_attention_mask):
             raise ValueError(
                 "LEAD flow_matching route mode requires attn_implementation='eager' or 'sdpa' "
@@ -616,18 +618,11 @@ class QwenVL3APlanningHead(LeadPR10Planning, nn.Module):
         return mask.unsqueeze(0).expand(int(batch_size), -1, -1)
 
     def _training_attention_masks(self, prefix_pad_masks, prefix_att_masks, perception_pad_masks,
-                                  perception_att_masks, suffix_pad_masks, suffix_att_masks,
-                                  prompt_only_len=-1, suffix_2d_mask=None):
+                                  perception_att_masks, suffix_pad_masks, suffix_att_masks, prompt_only_len=-1):
         if not self.official_attention_mask:
             pad_masks = torch.cat([prefix_pad_masks, perception_pad_masks, suffix_pad_masks], dim=1)
             att_masks = torch.cat([prefix_att_masks, perception_att_masks, suffix_att_masks], dim=1)
-            att_2d = make_att_2d_masks(pad_masks, att_masks)
-            if suffix_2d_mask is not None:
-                suffix_len = suffix_pad_masks.shape[1]
-                att_2d[:, -suffix_len:, -suffix_len:] = suffix_2d_mask & (
-                    suffix_pad_masks[:, None, :] & suffix_pad_masks[:, :, None]
-                )
-            return att_2d
+            return make_att_2d_masks(pad_masks, att_masks)
         return self._official_flex_attention_mask(
             prefix_pad_masks.shape[1], perception_pad_masks.shape[1], suffix_pad_masks.shape[1],
             prefix_pad_masks.shape[0], prefix_pad_masks.device, prompt_only_len,
@@ -699,7 +694,7 @@ class QwenVL3APlanningHead(LeadPR10Planning, nn.Module):
 
     def _forward_frozen_prefix(self, prefix_embs, perception_embs, suffix_embs, prefix_pad_masks, prefix_att_masks,
                                perception_pad_masks, perception_att_masks, suffix_pad_masks, suffix_att_masks,
-                               position_ids, ds_embeds, visual_pos_masks, suffix_2d_mask=None):
+                               position_ids, ds_embeds, visual_pos_masks):
         """Run the frozen prefix without autograd and retain its per-layer KV for the expert streams.
         Official mode uses main's causal prefix and retains PAD keys; backward and recomputation cover the
         expert tokens. The expert streams keep the configured joint segment mask."""
@@ -726,11 +721,6 @@ class QwenVL3APlanningHead(LeadPR10Planning, nn.Module):
             )[:, prefix_len:, :]
         else:
             expert_2d = make_att_2d_masks(expert_pad, torch.cat([perception_att_masks, suffix_att_masks], dim=1))
-            if suffix_2d_mask is not None:
-                suffix_len = suffix_pad_masks.shape[1]
-                expert_2d[:, -suffix_len:, -suffix_len:] = suffix_2d_mask & (
-                    suffix_pad_masks[:, None, :] & suffix_pad_masks[:, :, None]
-                )
             full_2d = torch.cat([
                 prefix_pad_masks[:, None, :].expand(bsz, expert_pad.shape[1], prefix_len), expert_2d,
             ], dim=2)
@@ -1758,27 +1748,17 @@ class QwenVL3APlanningHead(LeadPR10Planning, nn.Module):
             bsz, actions.device, prefix_embs.dtype, stage1_outs
         )
 
-        suffix_2d_mask = None
-        suffix_pos_offsets = None
-        route_actions = route_x_t = route_u_t = route_time = None
+        route_actions = route_x_t = route_u_t = None
         if getattr(self, "lead_route_flow", False):
             gt_route = kwargs.get("gt_route")
-            route_deltas = self._lead_route_deltas(gt_route)
-            route_actions = self._norm_route_delta(route_deltas)
+            route_angles = self._lead_route_angles(gt_route)
+            route_actions = self._norm_route_angle(route_angles)
             route_noise = self.sample_noise(route_actions.shape, route_actions.device)
-            route_time = self.sample_time(bsz, route_actions.device)
-            rt = route_time[:, None, None]
-            route_x_t = rt * route_noise + (1 - rt) * route_actions
+            route_x_t = t * route_noise + (1 - t) * route_actions
             route_u_t = route_noise - route_actions
-            cond_std = self.lead_route_cond_noise_std if self.training else 0.0
-            route_cond_norm = (
-                route_actions + cond_std * self.sample_noise(route_actions.shape, route_actions.device)
-                if cond_std > 0.0 else route_actions
-            )
             suffix_dtype = self.qwen3_vl_with_expert.qwen3_vl.language_model.layers[0].self_attn.q_proj.weight.dtype
-            suffix_embs, suffix_pad_masks, suffix_att_masks, suffix_2d_mask, suffix_pos_offsets = (
-                self._lead_flow_train_suffix(batch, route_x_t, route_time, route_cond_norm, x_t, time, suffix_dtype)
-            )
+            suffix_embs, suffix_pad_masks, suffix_att_masks = self._lead_flow_train_suffix(
+                batch, route_x_t, x_t, time, suffix_dtype)
         else:
             suffix_embs, suffix_pad_masks, suffix_att_masks = self.embed_suffix(
                 batch, x_t, time, ego_status_pred=None, use_gt_status=True, hist_traj=hist_traj,
@@ -1811,10 +1791,7 @@ class QwenVL3APlanningHead(LeadPR10Planning, nn.Module):
         perception_pos_ids_3d = torch.stack([perception_pos_ids_1d] * 3, dim=0)
 
         suffix_len = suffix_embs.shape[1]
-        if suffix_pos_offsets is not None:
-            suffix_range = suffix_pos_offsets.to(device=actions.device).view(1, -1).expand(bsz, -1)
-        else:
-            suffix_range = torch.arange(1, suffix_len + 1, device=actions.device).view(1, -1).expand(bsz, -1)
+        suffix_range = torch.arange(1, suffix_len + 1, device=actions.device).view(1, -1).expand(bsz, -1)
         suffix_pos_ids_1d = max_perception_pos + suffix_range
         suffix_pos_ids_3d = torch.stack([suffix_pos_ids_1d] * 3, dim=0)
 
@@ -1854,9 +1831,7 @@ class QwenVL3APlanningHead(LeadPR10Planning, nn.Module):
         elif not frozen_prefix:
             att_2d_masks = self._training_attention_masks(
                 prefix_pad_masks, prefix_att_masks, perception_pad_masks, perception_att_masks,
-                suffix_pad_masks, suffix_att_masks,
-                prompt_only_len if self.enable_traj_ar else -1,
-                suffix_2d_mask=suffix_2d_mask,
+                suffix_pad_masks, suffix_att_masks, prompt_only_len if self.enable_traj_ar else -1,
             )
             if batch.traj_answer_ids is not None:
                 for b_idx in range(bsz):
@@ -1953,10 +1928,7 @@ class QwenVL3APlanningHead(LeadPR10Planning, nn.Module):
             cached_len = prompt_only_len + perception_len
             prompt_percep_pad = torch.cat([valid_prompt_mask, perception_pad_masks], dim=1)
             cached_pad_2d = prompt_percep_pad[:, None, :].expand(bsz, suffix_len, cached_len)
-            suffix_att_2d = (
-                suffix_2d_mask if suffix_2d_mask is not None
-                else make_att_2d_masks(suffix_pad_masks, suffix_att_masks)
-            )
+            suffix_att_2d = make_att_2d_masks(suffix_pad_masks, suffix_att_masks)
             full_att_2d_mixed = torch.cat([cached_pad_2d, suffix_att_2d], dim=2)
             suffix_att_4d = self._prepare_attention_masks_4d(full_att_2d_mixed)
             suffix_pos_ids_sliced = position_ids[..., prefix_len + perception_len:]
@@ -1971,8 +1943,7 @@ class QwenVL3APlanningHead(LeadPR10Planning, nn.Module):
         elif frozen_prefix:
             prefix_out, perception_out, suffix_out = self._forward_frozen_prefix(
                 prefix_embs, perception_embs, suffix_embs, prefix_pad_masks, prefix_att_masks, perception_pad_masks,
-                perception_att_masks, suffix_pad_masks, suffix_att_masks, position_ids, _ds_embeds, _visual_pos_masks,
-                suffix_2d_mask=suffix_2d_mask)
+                perception_att_masks, suffix_pad_masks, suffix_att_masks, position_ids, _ds_embeds, _visual_pos_masks)
         else:
             def forward_func(prefix_embs, perception_embs, suffix_embs, att_mask, position_ids, _unused_return_middle_layers, q_len_rnd, ds_embeds, vis_pos_masks):
                 outputs, _, middle_layer_outputs = self.qwen3_vl_with_expert.forward(
@@ -2125,12 +2096,11 @@ class QwenVL3APlanningHead(LeadPR10Planning, nn.Module):
                     select_batch(route_actions, plan_indices),
                     select_batch(route_x_t, plan_indices),
                     select_batch(route_u_t, plan_indices),
-                    select_batch(route_time, plan_indices),
+                    select_batch(time, plan_indices),
                     select_batch(kwargs.get("gt_route"), plan_indices),
                     select_batch(pred_x_gt, plan_indices),
                     select_batch(_gt_trajs_raw, plan_indices),
                     select_batch(gt_ego_fut_masks, plan_indices),
-                    select_batch(time, plan_indices),
                     select_batch(kwargs.get("gt_target_speed"), plan_indices),
                     select_batch(kwargs.get("gt_brake"), plan_indices),
                 ))
@@ -2297,7 +2267,10 @@ class QwenVL3APlanningHead(LeadPR10Planning, nn.Module):
         num_steps = int(self.num_sample_steps if num_steps is None else num_steps)
 
         if noise is None:
-            noise = self.sample_noise((bsz, self.action_horizon, self.action_dim), device)
+            if getattr(self, "lead_route_flow", False):
+                noise = self._lead_flow_sample_noise((bsz, self.action_horizon, self.action_dim), device, seed_offset=1)
+            else:
+                noise = self.sample_noise((bsz, self.action_horizon, self.action_dim), device)
 
         self.qwen3_vl_with_expert.qwen3_vl.visual.config._attn_implementation = self.hf_attn_impl
 
@@ -2498,49 +2471,34 @@ class QwenVL3APlanningHead(LeadPR10Planning, nn.Module):
         flow_pred_route = None
         flow_speed_logits = None
         if getattr(self, "lead_route_flow", False):
-            # Step 1: cache 5 status tokens.
-            status_tokens = self._lead_status_tokens(batch, dtype)
-            status_pad = torch.ones((bsz, N_STATUS), device=device, dtype=torch.bool)
-            status_mask = torch.cat((
-                cached_pad_masks[:, None, :].expand(bsz, N_STATUS, -1),
-                torch.ones((bsz, N_STATUS, N_STATUS), device=device, dtype=torch.bool),
-            ), dim=2)
-            _, past_key_values = self._run_action_expert(
-                status_tokens, status_mask, past_key_values, max_perception_pos, use_cache=True)
+            # Step 1: cache 6 stable tokens (5 status + 1 target speed) once.
+            stable = self._lead_flow_stable_tokens(batch, dtype)
+            stable_pad, stable_marks = self._lead_flow_suffix_masks(stable)
+            prefix_mask = cached_pad_masks[:, None, :].expand(bsz, N_FLOW_STABLE, -1)
+            stable_mask = torch.cat((prefix_mask, make_att_2d_masks(stable_pad, stable_marks)), dim=2)
+            stable_hidden, past_key_values = self._run_action_expert(
+                stable, stable_mask, past_key_values, max_perception_pos, use_cache=True)
             if past_key_values is None:
-                raise RuntimeError("LEAD flow planning did not return an attention cache after status tokens")
-            cached_pad_masks = torch.cat((cached_pad_masks, status_pad), dim=1)
-            max_perception_pos = max_perception_pos + N_STATUS
+                raise RuntimeError("LEAD flow planning did not return an attention cache after stable tokens")
+            speed_dtype = self.target_speed_out_proj[0].weight.dtype
+            flow_speed_logits = self.target_speed_out_proj(stable_hidden[:, N_STATUS].to(speed_dtype)).float()
+            cached_pad_masks = torch.cat((cached_pad_masks, stable_pad), dim=1)
+            max_perception_pos = max_perception_pos + N_FLOW_STABLE
 
-            # Step 2: denoise 10 spatial route checkpoints via Flow Matching.
+            # Step 2: jointly denoise 10 route heading angles + 8 4 Hz trajectory deltas in one Euler loop.
             route_noise = kwargs.get("route_noise")
             if route_noise is None:
-                route_noise = self.sample_noise((bsz, N_ROUTE, 2), device)
+                route_noise = self._lead_flow_sample_noise((bsz, N_ROUTE, 1), device, seed_offset=0)
             r_t = route_noise.to(device=device, dtype=torch.float32)
-            r_time = torch.tensor(1.0, dtype=torch.float32, device=device)
-            while r_time >= -dt_val / 2:
-                v_r = self._denoise_route_step(
-                    cached_pad_masks, past_key_values, r_t.to(dtype), r_time.expand(bsz), max_perception_pos)
+            while time_tensor >= -dt_val / 2:
+                expanded_time = time_tensor.expand(bsz)
+                v_r, v_t = self._denoise_lead_joint_step(
+                    cached_pad_masks, past_key_values, r_t.to(dtype), x_t.to(dtype),
+                    expanded_time.to(dtype), max_perception_pos)
                 r_t = r_t + dt_val * v_r
-                r_time += dt_val
-            flow_pred_route = torch.cumsum(self._denorm_route_delta(r_t), dim=1)
-
-            # Step 3: trim temporary route-flow KV, then cache clean route condition (10) + target speed (1).
-            self._trim_kv_cache(past_key_values, cached_pad_masks.shape[1])
-            cond_speed = self._lead_route_cond_and_speed_tokens(r_t, dtype)
-            cond_pad = torch.ones((bsz, N_FLOW_ROUTE_COND), device=device, dtype=torch.bool)
-            cond_mask = torch.cat((
-                cached_pad_masks[:, None, :].expand(bsz, N_FLOW_ROUTE_COND, -1),
-                torch.ones((bsz, N_FLOW_ROUTE_COND, N_FLOW_ROUTE_COND), device=device, dtype=torch.bool),
-            ), dim=2)
-            cond_hidden, past_key_values = self._run_action_expert(
-                cond_speed, cond_mask, past_key_values, max_perception_pos, use_cache=True)
-            if past_key_values is None:
-                raise RuntimeError("LEAD flow planning did not return an attention cache after route condition")
-            speed_dtype = self.target_speed_out_proj[0].weight.dtype
-            flow_speed_logits = self.target_speed_out_proj(cond_hidden[:, -1].to(speed_dtype)).float()
-            cached_pad_masks = torch.cat((cached_pad_masks, cond_pad), dim=1)
-            max_perception_pos = max_perception_pos + N_FLOW_ROUTE_COND
+                x_t = x_t + dt_val * v_t
+                time_tensor += dt_val
+            flow_pred_route = self._route_points_from_angles(self._denorm_route_angle(r_t))
         elif getattr(self, "lead_pr10", False):
             stable = self._lead_stable_tokens(batch, dtype)
             stable_pad, stable_marks = self._lead_suffix_masks(stable)
@@ -2554,14 +2512,15 @@ class QwenVL3APlanningHead(LeadPR10Planning, nn.Module):
             cached_pad_masks = torch.cat((cached_pad_masks, stable_pad), dim=1)
             max_perception_pos = max_perception_pos + N_STABLE
 
-        while time_tensor >= -dt_val / 2:
-            expanded_time = time_tensor.expand(bsz)
-            v_t = self._denoise_step(
-                batch, cached_pad_masks, past_key_values, x_t.to(dtype), expanded_time.to(dtype),
-                max_perception_pos, ego_status_pred=ego_status_pred, use_gt_status=use_gt_ego_status, hist_traj=hist_traj,
-            )
-            x_t = x_t + dt_val * v_t
-            time_tensor += dt_val
+        if not getattr(self, "lead_route_flow", False):
+            while time_tensor >= -dt_val / 2:
+                expanded_time = time_tensor.expand(bsz)
+                v_t = self._denoise_step(
+                    batch, cached_pad_masks, past_key_values, x_t.to(dtype), expanded_time.to(dtype),
+                    max_perception_pos, ego_status_pred=ego_status_pred, use_gt_status=use_gt_ego_status, hist_traj=hist_traj,
+                )
+                x_t = x_t + dt_val * v_t
+                time_tensor += dt_val
 
         traj_pred_meter_deltas = self.denorm_delta(x_t)
         zeros = torch.zeros((bsz, 1, 2), device=device, dtype=x_t.dtype)
@@ -2610,18 +2569,24 @@ class QwenVL3APlanningHead(LeadPR10Planning, nn.Module):
                 past_key_values.key_cache[idx] = past_key_values.key_cache[idx][:, :, :cached_len]
                 past_key_values.value_cache[idx] = past_key_values.value_cache[idx][:, :, :cached_len]
 
-    def _denoise_route_step(self, cached_pad_masks, past_key_values, r_t, timestep, max_cached_position_ids):
+    def _denoise_lead_joint_step(self, cached_pad_masks, past_key_values, r_t, x_t, timestep, max_cached_position_ids):
         batch_size, cached_len = cached_pad_masks.shape
-        self._trim_kv_cache(past_key_values, cached_len)
+        trim = getattr(self, "_trim_kv_cache", None)
+        if trim is not None:
+            trim(past_key_values, cached_len)
+        else:
+            QwenVL3APlanningHead._trim_kv_cache(past_key_values, cached_len)
         dtype = self.qwen3_vl_with_expert.qwen3_vl.language_model.layers[0].self_attn.q_proj.weight.dtype
-        embeds = self._embed_route_flow_tokens(r_t, timestep, dtype)
+        embeds = self._lead_flow_joint_tokens(r_t, x_t, timestep, dtype)
         length = embeds.shape[1]
         mask = torch.cat((
             cached_pad_masks[:, None, :].expand(batch_size, length, cached_len),
-            torch.ones((batch_size, length, length), dtype=torch.bool, device=r_t.device),
+            torch.ones((batch_size, length, length), dtype=torch.bool, device=x_t.device),
         ), dim=2)
-        hidden, _ = self._run_action_expert(embeds, mask, past_key_values, max_cached_position_ids, mask_dtype=r_t.dtype)
-        return self._project_route_output(hidden)
+        hidden, _ = self._run_action_expert(embeds, mask, past_key_values, max_cached_position_ids, mask_dtype=x_t.dtype)
+        v_r = self._project_route_output(hidden[:, :N_ROUTE])
+        v_t = self._project_action_output(hidden[:, N_ROUTE:])
+        return v_r, v_t
 
     def _denoise_step(self, batch, cached_pad_masks, past_key_values, x_t, timestep, max_cached_position_ids,
                       *, ego_status_pred: Optional[torch.Tensor] = None, use_gt_status: bool = False, hist_traj=None):
@@ -2633,15 +2598,7 @@ class QwenVL3APlanningHead(LeadPR10Planning, nn.Module):
         else:
             QwenVL3APlanningHead._trim_kv_cache(past_key_values, cached_len)
 
-        if getattr(self, "lead_route_flow", False):
-            dtype = self.qwen3_vl_with_expert.qwen3_vl.language_model.layers[0].self_attn.q_proj.weight.dtype
-            embeds = self._embed_flow_tokens(x_t, timestep, dtype)
-            length = embeds.shape[1]
-            mask = torch.cat((
-                cached_pad_masks[:, None, :].expand(batch_size, length, cached_len),
-                torch.ones((batch_size, length, length), dtype=torch.bool, device=x_t.device),
-            ), dim=2)
-        elif getattr(self, "lead_pr10", False):
+        if getattr(self, "lead_pr10", False):
             dtype = self.qwen3_vl_with_expert.qwen3_vl.language_model.layers[0].self_attn.q_proj.weight.dtype
             embeds = self._embed_flow_tokens(x_t, timestep, dtype)
             length = embeds.shape[1]

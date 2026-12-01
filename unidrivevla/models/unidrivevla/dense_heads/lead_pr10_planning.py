@@ -1,33 +1,44 @@
-"""LEAD planning head: PR #10 regression parity and Cascaded Route Flow Matching, without MMCV."""
+"""LEAD planning head: PR #10 regression parity and Joint Coupled Flow Matching, without MMCV."""
+
+import math
 
 import torch
 from torch import nn
 from torch.nn import functional as F
 
-from unidrivevla.models.losses.flow_planning_loss import FlowPlanningLoss, _detached_integral
+from unidrivevla.models.losses.flow_planning_loss import _detached_integral
 from unidrivevla.models.unidrivevla.dense_heads.utils import create_sinusoidal_pos_embedding
 
 
 SPEED_CLASSES = (0.0, 4.0, 8.0, 10.0, 13.88888888, 16.0, 17.77777777, 20.0)
 N_STATUS, N_ROUTE, N_WAYPOINT = 5, 10, 8
 N_STABLE = N_STATUS + N_ROUTE + N_WAYPOINT + 1
-N_FLOW_ROUTE_COND = N_ROUTE + 1
-N_FLOW_SUFFIX = N_STATUS + N_ROUTE + N_ROUTE + 1 + N_WAYPOINT
+N_FLOW_STABLE = N_STATUS + 1
+N_FLOW_JOINT = N_ROUTE + N_WAYPOINT
+N_FLOW_SUFFIX = N_FLOW_STABLE + N_FLOW_JOINT
 
 LEAD_ROUTE_MODES = ("regression", "flow_matching")
-# Physical LEAD spatial route checkpoints: first checkpoint ~2.5 m ahead, then ~1.0 m arc-length increments.
-DEFAULT_ROUTE_DELTA_MEAN = [[2.5, 0.0]] + [[1.0, 0.0]] * (N_ROUTE - 1)
-DEFAULT_ROUTE_DELTA_STD = [[1.0, 0.5]] + [[0.5, 0.5]] * (N_ROUTE - 1)
+# Real LEAD spatial routes are strictly constant arc-length: 2.5 m first step, then 1.0 m increments.
+DEFAULT_ROUTE_ARC_LENGTHS = (2.5,) + (1.0,) * (N_ROUTE - 1)
+# Unwrapped step heading angle stats (radians), calibrated to real LEAD v15 train/val distributions
+# (step 0 std ~0.08-0.11 rad, steps 1..9 std ~0.16-0.26 rad, symmetric zero mean).
+DEFAULT_ROUTE_ANGLE_MEAN = (0.0,) * N_ROUTE
+DEFAULT_ROUTE_ANGLE_STD = (0.15,) + (0.25,) * (N_ROUTE - 1)
 
 
-def _resolve_route_stats(values, default, name):
-    tensor = torch.as_tensor(default if values is None else values, dtype=torch.float32)
-    if tensor.shape == (2,):
-        tensor = tensor.unsqueeze(0).expand(N_ROUTE, 2).clone()
-    elif tensor.shape != (N_ROUTE, 2):
-        raise ValueError(f"{name} must have shape [2] or [{N_ROUTE}, 2], got {tuple(tensor.shape)}")
+def _resolve_route_1d(values, default, name, *, positive=False):
+    raw = default if values is None else values
+    tensor = torch.as_tensor(raw, dtype=torch.float32)
+    if tensor.ndim == 0:
+        tensor = tensor.expand(N_ROUTE).clone()
+    elif tensor.shape == (1,):
+        tensor = tensor.expand(N_ROUTE).clone()
+    elif tensor.shape != (N_ROUTE,):
+        raise ValueError(f"{name} must be a scalar or shape [{N_ROUTE}], got {tuple(tensor.shape)}")
     if not torch.isfinite(tensor).all():
         raise ValueError(f"{name} must be finite")
+    if positive and bool((tensor <= 0).any()):
+        raise ValueError(f"{name} must be strictly positive")
     return tensor
 
 
@@ -36,9 +47,11 @@ class LeadPR10Planning:
 
     Supports two mutually exclusive route modes:
       - ``regression``: exact PR #10 (5fce121) parameter names, token layout, losses, and outputs.
-      - ``flow_matching``: Cascaded Route Flow Matching (Status -> Route Flow -> Clean Route Condition +
-        Target Speed -> Trajectory Flow) with zero deterministic regression heads and overlap-masked
-        lateral consistency between spatial route and temporal trajectory.
+      - ``flow_matching``: Joint Coupled Flow Matching ([Status(5), TargetSpeed(1)] cached once,
+        then [RouteFlow(10) + TrajFlow(8)] jointly denoised at a shared timestep t on the exact
+        constant-arc-length heading-angle manifold) with zero regression heads, zero exposure bias,
+        PR #10 inference latency (11 action-expert forwards), deterministic closed-loop ODE noise,
+        and bidirectional overlap-masked lateral consistency between route and trajectory.
     """
 
     def _init_lead_planning(self, hidden, dtype):
@@ -62,27 +75,24 @@ class LeadPR10Planning:
             nn.Linear(hidden, hidden), nn.ReLU(inplace=True), nn.Linear(hidden, len(SPEED_CLASSES))).to(dtype)
 
         if self.lead_route_flow:
-            route_mean = _resolve_route_stats(
-                getattr(self, "lead_route_delta_mean", None), DEFAULT_ROUTE_DELTA_MEAN, "lead_route_delta_mean")
-            route_std = _resolve_route_stats(
-                getattr(self, "lead_route_delta_std", None), DEFAULT_ROUTE_DELTA_STD, "lead_route_delta_std")
-            if bool((route_std <= 0).any()):
-                raise ValueError("lead_route_delta_std must be strictly positive")
-            self.register_buffer("route_delta_mean", route_mean, persistent=False)
-            self.register_buffer("route_delta_std", route_std, persistent=False)
-            self.route_in_proj = nn.Linear(2, hidden).to(dtype)
+            arc_lengths = _resolve_route_1d(
+                getattr(self, "lead_route_arc_lengths", None), DEFAULT_ROUTE_ARC_LENGTHS,
+                "lead_route_arc_lengths", positive=True)
+            angle_mean = _resolve_route_1d(
+                getattr(self, "lead_route_angle_mean", None), DEFAULT_ROUTE_ANGLE_MEAN, "lead_route_angle_mean")
+            angle_std = _resolve_route_1d(
+                getattr(self, "lead_route_angle_std", None), DEFAULT_ROUTE_ANGLE_STD,
+                "lead_route_angle_std", positive=True)
+            self.register_buffer("route_arc_lengths", arc_lengths, persistent=False)
+            self.register_buffer("route_angle_mean", angle_mean, persistent=False)
+            self.register_buffer("route_angle_std", angle_std, persistent=False)
+            self.route_in_proj = nn.Linear(1, hidden).to(dtype)
             self.route_time_mlp_in = nn.Linear(2 * hidden, hidden).to(dtype)
             self.route_time_mlp_out = nn.Linear(hidden, hidden).to(dtype)
             self.route_step_embedding = nn.Parameter(
                 nn.init.uniform_(torch.empty(1, N_ROUTE, hidden, dtype=dtype), -0.02, 0.02))
-            self.route_cond_proj = nn.Linear(2, hidden).to(dtype)
             # Mirror action_out_proj: keep flow velocity projection in FP32 by default.
-            self.route_out_proj = nn.Linear(hidden, 2)
-            self.loss_route_flow = FlowPlanningLoss(
-                use_min_snr_loss=True, min_snr_gamma=5.0, loss_weight=1.0,
-                hybrid_loss_weight=0.5, detach_window_size=3,
-                delta_mu=route_mean.tolist(), delta_std=route_std.tolist(),
-            )
+            self.route_out_proj = nn.Linear(hidden, 1)
         else:
             self.route_query = nn.Parameter(nn.init.uniform_(torch.empty(1, N_ROUTE, hidden, dtype=dtype)))
             self.deterministic_waypoint_query = nn.Parameter(
@@ -169,25 +179,50 @@ class LeadPR10Planning:
         return dict(pred_route=route, pred_waypoints=waypoints, **self._lead_speed_dict(logits),
                     plan_speed_5hz=None, plan_spat_2m=None)
 
-    # ------------------------------------------------------------------ Cascaded Route Flow Matching helpers
+    # ------------------------------------------------------------------ Joint Coupled Flow Matching helpers
 
     @staticmethod
-    def _lead_route_deltas(gt_route):
+    def _lead_route_angles(gt_route):
+        """Extract continuous unwrapped step heading angles [B, 10, 1] in radians from [B, 10, 2] gt_route."""
         if gt_route is None or gt_route.ndim != 3 or gt_route.shape[1:] != (N_ROUTE, 2):
             shape = None if gt_route is None else tuple(gt_route.shape)
             raise ValueError(f"LEAD route flow requires gt_route of shape [B, {N_ROUTE}, 2], got {shape}")
         gt_route = gt_route.float()
-        return torch.cat((gt_route[:, :1], gt_route[:, 1:] - gt_route[:, :-1]), dim=1)
+        deltas = torch.cat((gt_route[:, :1], gt_route[:, 1:] - gt_route[:, :-1]), dim=1)
+        raw = torch.atan2(deltas[..., 1], deltas[..., 0])
+        diff = torch.remainder(raw[:, 1:] - raw[:, :-1] + math.pi, 2.0 * math.pi) - math.pi
+        unwrapped = torch.cat((raw[:, :1], raw[:, :1] + torch.cumsum(diff, dim=1)), dim=1)
+        return unwrapped.unsqueeze(-1)
 
-    def _norm_route_delta(self, delta_meter):
-        mu = self.route_delta_mean.to(device=delta_meter.device, dtype=delta_meter.dtype)
-        std = self.route_delta_std.to(device=delta_meter.device, dtype=delta_meter.dtype)
-        return (delta_meter - mu) / (std + 1e-6)
+    def _norm_route_angle(self, angle_rad):
+        mu = self.route_angle_mean.to(device=angle_rad.device, dtype=angle_rad.dtype).view(1, N_ROUTE, 1)
+        std = self.route_angle_std.to(device=angle_rad.device, dtype=angle_rad.dtype).view(1, N_ROUTE, 1)
+        return (angle_rad - mu) / (std + 1e-6)
 
-    def _denorm_route_delta(self, delta_norm):
-        mu = self.route_delta_mean.to(device=delta_norm.device, dtype=delta_norm.dtype)
-        std = self.route_delta_std.to(device=delta_norm.device, dtype=delta_norm.dtype)
-        return delta_norm * (std + 1e-6) + mu
+    def _denorm_route_angle(self, angle_norm):
+        mu = self.route_angle_mean.to(device=angle_norm.device, dtype=angle_norm.dtype).view(1, N_ROUTE, 1)
+        std = self.route_angle_std.to(device=angle_norm.device, dtype=angle_norm.dtype).view(1, N_ROUTE, 1)
+        return angle_norm * (std + 1e-6) + mu
+
+    def _route_deltas_from_angles(self, angles_rad):
+        theta = angles_rad.float().squeeze(-1)
+        lens = self.route_arc_lengths.to(device=theta.device, dtype=torch.float32).view(1, N_ROUTE)
+        return torch.stack((lens * torch.cos(theta), lens * torch.sin(theta)), dim=-1)
+
+    def _route_points_from_angles(self, angles_rad, *, detach_window=None):
+        deltas = self._route_deltas_from_angles(angles_rad)
+        if detach_window is None:
+            return torch.cumsum(deltas, dim=1)
+        return _detached_integral(deltas, int(detach_window))
+
+    def _lead_flow_sample_noise(self, shape, device, *, seed_offset=0):
+        """Deterministic typical-set N(0, I) noise for jitter-free closed-loop ODE integration when seeded."""
+        seed = getattr(self, "lead_inference_seed", None)
+        if seed is None:
+            return self.sample_noise(shape, device)
+        gen = torch.Generator(device="cpu").manual_seed(int(seed) + int(seed_offset))
+        single = torch.normal(mean=0.0, std=1.0, size=(1, *shape[1:]), generator=gen, dtype=torch.float32)
+        return single.to(device=device).expand(shape).contiguous()
 
     def _project_route_output(self, route_out):
         projection = self.route_out_proj
@@ -210,71 +245,48 @@ class LeadPR10Planning:
 
         return self._apply_checkpoint(mlp_func, fused)
 
-    def _embed_route_cond_tokens(self, route_norm, dtype):
-        proj_dtype = self.route_cond_proj.weight.dtype
-        cond = self._apply_checkpoint(self.route_cond_proj, route_norm.to(dtype=proj_dtype))
-        return cond.to(dtype=dtype) + self.route_step_embedding.to(dtype=dtype)
+    def _lead_flow_stable_tokens(self, batch, dtype):
+        status = self._lead_status_tokens(batch, dtype)
+        speed = self.target_speed_query.expand(status.shape[0], -1, -1).to(dtype=dtype)
+        return torch.cat((status, speed), dim=1)
 
-    def _lead_route_cond_and_speed_tokens(self, route_norm, dtype):
-        cond = self._embed_route_cond_tokens(route_norm, dtype)
-        speed = self.target_speed_query.expand(cond.shape[0], -1, -1).to(dtype=dtype)
-        return torch.cat((cond, speed), dim=1)
+    def _lead_flow_joint_tokens(self, route_x_t, traj_x_t, timestep, dtype):
+        route_flow = self._embed_route_flow_tokens(route_x_t, timestep, dtype)
+        traj_flow = self._embed_flow_tokens(traj_x_t, timestep, dtype)
+        return torch.cat((route_flow, traj_flow), dim=1)
 
     @staticmethod
-    def _lead_flow_suffix_layout(batch_size, device):
-        """Exact 2D attention mask and relative position offsets for single-pass cascaded flow training.
+    def _lead_flow_suffix_masks(tokens):
+        """Standard block-causal attention marks for Joint Coupled Flow Matching.
 
-        Token layout (34 tokens):
-          [0:5]   Status           pos +1..+5   attends to: Status
-          [5:15]  RouteFlow        pos +6..+15  attends to: Status, RouteFlow (isolated from RouteCond/Speed/Traj)
-          [15:25] RouteCond        pos +6..+15  attends to: Status, RouteCond, Speed (isolated from RouteFlow/Traj)
-          [25]    TargetSpeed      pos +16      attends to: Status, RouteCond, Speed
-          [26:34] TrajFlow         pos +17..+24 attends to: Status, RouteCond, Speed, TrajFlow
+        Token layout (24 tokens):
+          [0:5]   Status       mark=1,0,0,0,0 -> attends to Prefix, Perception, Status
+          [5]     TargetSpeed  mark=1         -> attends to Prefix, Perception, Status, TargetSpeed
+          [6:24]  Route+Traj   mark=1,0,...,0 -> attends to Prefix, Perception, Status, TargetSpeed, and
+                                                 bidirectionally between RouteFlow (10) and TrajFlow (8)
         """
-        s_status = slice(0, N_STATUS)
-        s_route_flow = slice(N_STATUS, N_STATUS + N_ROUTE)
-        s_route_cond = slice(N_STATUS + N_ROUTE, N_STATUS + 2 * N_ROUTE)
-        s_speed = slice(N_STATUS + 2 * N_ROUTE, N_STATUS + 2 * N_ROUTE + 1)
-        s_cond_speed = slice(N_STATUS + N_ROUTE, N_STATUS + 2 * N_ROUTE + 1)
-        s_traj = slice(N_STATUS + 2 * N_ROUTE + 1, N_FLOW_SUFFIX)
-
-        mask = torch.zeros((N_FLOW_SUFFIX, N_FLOW_SUFFIX), device=device, dtype=torch.bool)
-        mask[s_status, s_status] = True
-        mask[s_route_flow, s_status] = True
-        mask[s_route_flow, s_route_flow] = True
-        mask[s_cond_speed, s_status] = True
-        mask[s_cond_speed, s_cond_speed] = True
-        mask[s_traj, s_status] = True
-        mask[s_traj, s_cond_speed] = True
-        mask[s_traj, s_traj] = True
-
-        offsets = torch.cat((
-            torch.arange(1, N_STATUS + 1, device=device),
-            torch.arange(N_STATUS + 1, N_STATUS + N_ROUTE + 1, device=device),
-            torch.arange(N_STATUS + 1, N_STATUS + N_ROUTE + 1, device=device),
-            torch.tensor([N_STATUS + N_ROUTE + 1], device=device),
-            torch.arange(N_STATUS + N_ROUTE + 2, N_STATUS + N_ROUTE + 2 + N_WAYPOINT, device=device),
-        ))
-        pad = torch.ones((batch_size, N_FLOW_SUFFIX), device=device, dtype=torch.bool)
-        # First mark=True isolates suffix from prefix/perception queries in _training_attention_masks.
+        pad = torch.ones(tokens.shape[:2], device=tokens.device, dtype=torch.bool)
         marks = torch.zeros_like(pad)
-        marks[:, 0] = True
-        return pad, marks, mask.unsqueeze(0).expand(batch_size, -1, -1), offsets
+        marks[:, 0] = marks[:, N_STATUS] = True
+        if tokens.shape[1] > N_FLOW_STABLE:
+            marks[:, N_FLOW_STABLE] = True
+        return pad, marks
 
-    def _lead_flow_train_suffix(self, batch, route_x_t, route_time, route_cond_norm, traj_x_t, traj_time, dtype):
-        status = self._lead_status_tokens(batch, dtype)
-        route_flow = self._embed_route_flow_tokens(route_x_t, route_time, dtype)
-        cond_speed = self._lead_route_cond_and_speed_tokens(route_cond_norm, dtype)
-        traj_flow = self._embed_flow_tokens(traj_x_t, traj_time, dtype)
-        suffix = torch.cat((status, route_flow, cond_speed, traj_flow), dim=1)
-        pad, marks, mask_2d, offsets = self._lead_flow_suffix_layout(status.shape[0], status.device)
-        return suffix, pad, marks, mask_2d, offsets
+    def _lead_flow_train_suffix(self, batch, route_x_t, traj_x_t, timestep, dtype):
+        stable = self._lead_flow_stable_tokens(batch, dtype)
+        joint = self._lead_flow_joint_tokens(route_x_t, traj_x_t, timestep, dtype)
+        suffix = torch.cat((stable, joint), dim=1)
+        pad, marks = self._lead_flow_suffix_masks(suffix)
+        return suffix, pad, marks
 
-    def _lead_route_traj_consistency_loss(self, pred_traj_meter, gt_traj_meter, gt_traj_mask, gt_route, traj_time):
-        """Overlap-masked lateral alignment between 4 Hz predicted trajectory and arc-length GT route.
+    def _lead_route_traj_consistency_loss(self, pred_traj_meter, pred_route_meter, gt_traj_meter,
+                                          gt_traj_mask, gt_route, time):
+        """Bidirectional overlap-masked lateral alignment between predicted trajectory and predicted route.
 
-        Projects each GT waypoint onto its nearest route polyline segment; points past the route endpoint
-        or behind ego are excluded, and gradients act strictly perpendicular to the local route tangent.
+        Projects each GT waypoint onto its nearest GT route polyline segment (k, alpha) to define the local
+        arc-length correspondence and normal vector; evaluates pred_route at the same (k, alpha) so BOTH
+        pred_traj_meter and pred_route_meter receive strictly perpendicular lateral consistency gradients,
+        with exact zero loss at ground truth and out-of-range waypoints masked out.
         """
         bsz, steps, _ = gt_traj_meter.shape
         device = pred_traj_meter.device
@@ -297,50 +309,59 @@ class LeadPR10Planning:
 
         batch_idx = torch.arange(bsz, device=device)[:, None].expand(bsz, steps)
         step_idx = torch.arange(steps, device=device)[None, :].expand(bsz, steps)
-        a_star = seg_a[batch_idx, best_seg]
+        gt_closest_star = closest[batch_idx, step_idx, best_seg]
         v_star = seg_v[batch_idx, best_seg]
         len_star = seg_len[batch_idx, best_seg]
         raw_star = proj_raw[batch_idx, step_idx, best_seg]
+        alpha_star = alpha[batch_idx, step_idx, best_seg]
+
+        pred_poly = torch.cat((origin, pred_route_meter.float()), dim=1)
+        pred_a = pred_poly[:, :-1][batch_idx, best_seg]
+        pred_b = pred_poly[:, 1:][batch_idx, best_seg]
+        pred_route_at_w = pred_a + alpha_star.unsqueeze(-1) * (pred_b - pred_a)
 
         tangent = v_star / len_star.clamp_min(1e-4).unsqueeze(-1)
         normal = torch.stack((-tangent[..., 1], tangent[..., 0]), dim=-1)
 
-        lat_gt = ((gt_w - a_star) * normal).sum(dim=-1)
-        lat_pred = ((pred_traj_meter.float() - a_star) * normal).sum(dim=-1)
+        lat_gt = ((gt_w - gt_closest_star) * normal).sum(dim=-1)
+        lat_pred = ((pred_traj_meter.float() - pred_route_at_w) * normal).sum(dim=-1)
 
         overlap = (len_star > 0.1) & ~((best_seg == (N_ROUTE - 1)) & (raw_star > 1.0)) & ~((best_seg == 0) & (raw_star < 0.0))
         if gt_traj_mask is not None:
             mask = gt_traj_mask.squeeze(1) if gt_traj_mask.dim() == 3 and gt_traj_mask.shape[1] == 1 else gt_traj_mask
             overlap = overlap & (mask.to(device=device) > 0.5)
         if not bool(overlap.any()):
-            return pred_traj_meter.sum() * 0.0
+            return (pred_traj_meter.sum() + pred_route_meter.sum()) * 0.0
 
-        clean_weight = (1.0 - traj_time.float()).clamp(0.0, 1.0)[:, None]
+        clean_weight = (1.0 - time.float()).clamp(0.0, 1.0)[:, None]
         per_point = F.smooth_l1_loss(lat_pred, lat_gt, beta=0.25, reduction="none") * clean_weight
         mask_f = overlap.float()
         return (per_point * mask_f).sum() / mask_f.sum().clamp_min(1.0)
 
-    def _lead_flow_losses(self, suffix_out, route_actions, route_x_t, route_u_t, route_time, gt_route,
-                          pred_traj_x0_norm, traj_deltas_raw, traj_mask, traj_time, speed, brake):
+    def _lead_flow_losses(self, suffix_out, route_actions, route_x_t, route_u_t, time, gt_route,
+                          pred_traj_x0_norm, traj_deltas_raw, traj_mask, speed, brake):
         if gt_route is None or speed is None or brake is None:
             raise ValueError("LEAD flow training requires gt_route, gt_target_speed, and gt_brake")
         if suffix_out.shape[1] != N_FLOW_SUFFIX:
             raise ValueError(f"expected {N_FLOW_SUFFIX} LEAD flow suffix tokens, got {suffix_out.shape[1]}")
-        route_hidden = suffix_out[:, N_STATUS:N_STATUS + N_ROUTE]
-        speed_hidden = suffix_out[:, N_STATUS + 2 * N_ROUTE]
+        speed_hidden = suffix_out[:, N_STATUS]
+        route_hidden = suffix_out[:, N_FLOW_STABLE:N_FLOW_STABLE + N_ROUTE]
 
         route_v_pred = self._apply_checkpoint(self._project_route_output, route_hidden)
-        rt_exp = route_time[:, None, None].float()
-        pred_route_x0_norm = route_x_t.float() - rt_exp * route_v_pred
-        loss_route_fm = self.loss_route_flow(
-            route_v_pred, route_u_t.float(), route_time.float(),
-            pred_x0=pred_route_x0_norm, gt_x0=route_actions.float(),
-        )
-        pred_route_deltas = self._denorm_route_delta(pred_route_x0_norm)
-        pred_route_meter = _detached_integral(pred_route_deltas, self.loss_route_flow.detach_window_size)
-        endpoint_err = F.l1_loss(pred_route_meter[:, -1], gt_route.float()[:, -1], reduction="none").mean(dim=-1)
-        loss_route_end = ((1.0 - route_time.float()).clamp(0.0, 1.0) * endpoint_err).mean()
-        loss_spatial_route = loss_route_fm + 0.5 * loss_route_end
+        t = time.float()
+        alpha_t = 1.0 - t
+        snr = (alpha_t ** 2) / (t ** 2 + 1e-8)
+        min_snr_w = torch.minimum(snr, torch.full_like(snr, 5.0)) / (snr + 1e-8)
+        loss_route_vel = (F.mse_loss(route_v_pred, route_u_t.float(), reduction="none") * min_snr_w[:, None, None]).mean()
+
+        pred_route_x0_norm = route_x_t.float() - t[:, None, None] * route_v_pred
+        pred_route_angles = self._denorm_route_angle(pred_route_x0_norm)
+        pred_route_meter = self._route_points_from_angles(pred_route_angles, detach_window=3)
+        clean_w = alpha_t.clamp(0.0, 1.0)
+        gt_route_f = gt_route.float()
+        route_meter_err = F.mse_loss(pred_route_meter, gt_route_f, reduction="none").mean(dim=(1, 2))
+        route_end_err = F.l1_loss(pred_route_meter[:, -1], gt_route_f[:, -1], reduction="none").mean(dim=-1)
+        loss_spatial_route = loss_route_vel + 0.5 * (clean_w * route_meter_err).mean() + 0.5 * (clean_w * route_end_err).mean()
 
         speed_dtype = self.target_speed_out_proj[0].weight.dtype
         speed_logits = self.target_speed_out_proj(speed_hidden.to(speed_dtype)).float()
@@ -356,13 +377,14 @@ class LeadPR10Planning:
             pred_traj_meter = _detached_integral(pred_traj_deltas, 3)
             gt_traj_meter = traj_deltas_raw.float().cumsum(dim=1)
             losses["loss_route_traj_consistency"] = weight * self._lead_route_traj_consistency_loss(
-                pred_traj_meter, gt_traj_meter, traj_mask, gt_route, traj_time)
+                pred_traj_meter, pred_route_meter, gt_traj_meter, traj_mask, gt_route_f, t)
         return losses
 
     def _lead_flow_zero_losses(self, suffix_out):
-        route_v = self._apply_checkpoint(self._project_route_output, suffix_out[:, N_STATUS:N_STATUS + N_ROUTE])
+        route_v = self._apply_checkpoint(
+            self._project_route_output, suffix_out[:, N_FLOW_STABLE:N_FLOW_STABLE + N_ROUTE])
         speed_dtype = self.target_speed_out_proj[0].weight.dtype
-        speed_logits = self.target_speed_out_proj(suffix_out[:, N_STATUS + 2 * N_ROUTE].to(speed_dtype)).float()
+        speed_logits = self.target_speed_out_proj(suffix_out[:, N_STATUS].to(speed_dtype)).float()
         zero = route_v.sum() * 0.0 + speed_logits.sum() * 0.0
         losses = dict(loss_spatial_route=zero, loss_target_speed=zero)
         if float(getattr(self, "lead_route_consistency_weight", 0.1)) > 0.0:

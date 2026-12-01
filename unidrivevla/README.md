@@ -305,9 +305,9 @@ STAGE2_CHECKPOINT=/path/to/lead-stage2/last.ckpt GPUS=4 DATA=lead bash scripts/t
 
 这三套 LEAD 配方以数据迭代为单位预热 1,000 步。空间路线、速度和定时轨迹用于控制，物体运动监督另行训练。CARLA 闭环成绩需要对实际路线运行官方 evaluator。
 
-动作专家接收 5 个状态 token（车速、命令、当前/前/下一个目标点），默认采用 **Cascaded Route Flow Matching**（`profile.lead_route_mode=flow_matching`）替换 PR #10 的确定性回归头：先用 Flow Matching 生成 10 点空间路线 `pred_route`，再以去噪后的空间路线为条件预测 8 档目标速度分布并用 Flow Matching 生成 8 点 4 Hz 定时轨迹 `traj`（`pred_waypoints` 直接复用 `traj`，训练时附加重叠路段上的法向一致性软约束 `loss_route_traj_consistency`）。如需复现 PR #10 原版确定性回归头，启动时加 `profile.lead_route_mode=regression`。输出 `traj`、`pred_route` 和 `pred_waypoints` 是 PR10 的原生 forward/right XY，通用 `pred_traj` 使用 forward/left 和朝向；开环评测 `evaluator.name=lead` 同时统计轨迹 `ADE`/`FDE`/`L2`、空间路线 `route_ADE`/`route_FDE` 和速度 `target_speed_MAE`。多机训练可通过 `NNODES`、`NODE_RANK`、`MASTER_ADDR` 传给 `run_unidrivevla_train.sh`。LEAD 闭环见 [运行说明](docs/LEAD_CLOSEDLOOP.md)。
+动作专家接收 5 个状态 token（车速、命令、当前/前/下一个目标点），默认采用 **Joint Coupled Flow Matching**（`profile.lead_route_mode=flow_matching`）替换 PR #10 的确定性回归头：先缓存 `[Status(5), TargetSpeed(1)]` 并预测 8 档目标速度分布，再在同一时间步 `t` 下将 10 个恒定弧长航向角空间路线 token 与 8 个 4 Hz 定时轨迹 token 联合双向去噪（总 suffix 24 tokens、推理仅 11 次 action expert 前向，与 PR #10 同速；通过精确弧长 `[2.5, 1.0, ..., 1.0]` 重建 `pred_route`，`pred_waypoints` 直接复用 `traj`，支持确定性 `lead_inference_seed=0` 消除 20 Hz 闭环转向抖动，训练时附加重叠路段上的双向法向一致性约束 `loss_route_traj_consistency`）。如需复现 PR #10 原版确定性回归头，启动时加 `profile.lead_route_mode=regression`。输出 `traj`、`pred_route` 和 `pred_waypoints` 是 PR10 的原生 forward/right XY，通用 `pred_traj` 使用 forward/left 和朝向；开环评测 `evaluator.name=lead` 同时统计轨迹 `ADE`/`FDE`/`L2`、空间路线 `route_ADE`/`route_FDE` 和速度 `target_speed_MAE`。多机训练可通过 `NNODES`、`NODE_RANK`、`MASTER_ADDR` 传给 `run_unidrivevla_train.sh`。LEAD 闭环见 [运行说明](docs/LEAD_CLOSEDLOOP.md)。
 
-`python tools/check_lead_pr10.py` 直接从 `5fce121` 对照模板、投影、token、掩码、动作输出和训练损失（回归模式精确对齐）；`python tools/check_lead_flow_route.py` 验证 Cascaded Route Flow Matching 的训练/推理精确等价性、掩码与位置编码隔离、法向一致性几何梯度和开环评测。
+`python tools/check_lead_pr10.py` 直接从 `5fce121` 对照模板、投影、token、掩码、动作输出和训练损失（回归模式精确对齐）；`python tools/check_lead_flow_route.py` 验证 Joint Coupled Flow Matching 的恒定弧长航向角重构、训练/推理精确等价性、双向法向一致性梯度、确定性闭环采样与开环评测。
 
 [lead-pr10]: https://github.com/xiaomi-research/UniDriveVLA/pull/10
 
@@ -726,7 +726,7 @@ $PY -B $CHECKER --root $BUNDLE --native-anchors $ANCHORS --vqa-image $IMAGE \
 | `python tools/check_multidomain.py` | CPU、tiny stub：共享骨干/私有 heads、source routing、同质 batch、checkpoint 迁移与参数去重；不构造 Qwen 全模型 |
 | `python tools/check_peft_trainability.py` | CPU、tiny HF mock：真实 wrapper 构造和 WASP 注入、冻结、梯度、优化器及状态恢复 |
 | `python tools/check_lead_pr10.py` | CPU 对照 PR10 原始函数：三相机投影、命令/目标点 token、动作输出和损失（回归模式精确对齐） |
-| `python tools/check_lead_flow_route.py` | CPU：LEAD Cascaded Route Flow Matching 训练/推理精确等价、掩码/位置隔离、法向一致性梯度、开环路线/速度评测与 `infer.py` 配置恢复 |
+| `python tools/check_lead_flow_route.py` | CPU：LEAD Joint Coupled Flow Matching 恒定弧长航向角重构、训练/推理精确等价、双向法向一致性梯度、确定性闭环采样与 `infer.py` 配置恢复 |
 | `python tools/check_lead_closedloop.py` | CPU 合成输入：PR10 三相机、命令/目标点 RPC、模型返回字段；不运行 CARLA |
 | `python tools/check_lead_entrypoints.py` | CPU、官方 API stub：前端生命周期、控制器调用和 shell→官方 evaluator 启动契约 |
 | `python tools/check_release_recipes.py` | CPU：实际 Hydra 合成后的 nuScenes 2B without-ego、LEAD Stage 1 和通用配方 |

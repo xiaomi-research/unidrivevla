@@ -308,7 +308,11 @@ def parallelize(model: nn.Module, args, ctx, *, inference: bool = False) -> nn.M
     master = None if args.precision == "native" else torch.float32 if args.strategy == "fsdp" else DTYPES[args.precision]
     with torch.no_grad():
         for param in model.parameters():
-            should_cast = param.requires_grad or (args.strategy == "ddp" and args.ddp_cast_frozen_parameters)
+            should_cast = (
+                param.requires_grad
+                or (args.strategy == "fsdp" and param not in replicated)
+                or (args.strategy == "ddp" and args.ddp_cast_frozen_parameters)
+            )
             if master is not None and should_cast and param.is_floating_point() and param.dtype != master:
                 param.data = param.data.to(master)
     managed = [p for p in model.parameters() if p not in replicated]

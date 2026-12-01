@@ -94,12 +94,14 @@ class Profile:
     lr_microstep: bool = False  # main's native schedules update the LR every data micro-batch
     warmup_in_microsteps: bool = False  # some released configs specify a fixed number of data iterations
     # LEAD route head mode: "regression" keeps exact PR #10 (5fce121) compatibility for old checkpoints;
-    # config/profile/lead.yaml enables "flow_matching" (Cascaded Route Flow Matching) by default.
+    # config/profile/lead.yaml enables "flow_matching" (Joint Coupled Flow Matching on the constant
+    # arc-length heading-angle manifold) by default.
     lead_route_mode: str = "regression"
-    lead_route_delta_mean: Optional[List] = None
-    lead_route_delta_std: Optional[List] = None
-    lead_route_cond_noise_std: float = 0.05
+    lead_route_arc_lengths: Optional[List[float]] = None
+    lead_route_angle_mean: Optional[List[float]] = None
+    lead_route_angle_std: Optional[List[float]] = None
     lead_route_consistency_weight: float = 0.1
+    lead_inference_seed: Optional[int] = 0
 
     @classmethod
     def from_config(cls, cfg) -> "Profile":
@@ -131,10 +133,11 @@ class Profile:
                              "MotionAnchorSineEncoder")
         if profile.lead_route_mode not in ("regression", "flow_matching"):
             raise ValueError(f"profile.lead_route_mode must be 'regression' or 'flow_matching', got {profile.lead_route_mode!r}")
-        if not math.isfinite(float(profile.lead_route_cond_noise_std)) or float(profile.lead_route_cond_noise_std) < 0.0:
-            raise ValueError("profile.lead_route_cond_noise_std must be finite and non-negative")
         if not math.isfinite(float(profile.lead_route_consistency_weight)) or float(profile.lead_route_consistency_weight) < 0.0:
             raise ValueError("profile.lead_route_consistency_weight must be finite and non-negative")
+        if profile.lead_inference_seed is not None and (
+                isinstance(profile.lead_inference_seed, bool) or not isinstance(profile.lead_inference_seed, int)):
+            raise ValueError("profile.lead_inference_seed must be null or an integer")
         return profile
 
     def command_id(self, name: str) -> int:
@@ -661,10 +664,11 @@ def head_kwargs(profile: Profile, vlm_path: str, vae_path: Optional[str], train_
         cast_inference_mask=profile.cast_inference_mask, processor_use_fast=profile.processor_use_fast,
         cast_stream_dtype=profile.cast_stream_dtype,
         lead_route_mode=profile.lead_route_mode,
-        lead_route_delta_mean=profile.lead_route_delta_mean,
-        lead_route_delta_std=profile.lead_route_delta_std,
-        lead_route_cond_noise_std=profile.lead_route_cond_noise_std,
+        lead_route_arc_lengths=profile.lead_route_arc_lengths,
+        lead_route_angle_mean=profile.lead_route_angle_mean,
+        lead_route_angle_std=profile.lead_route_angle_std,
         lead_route_consistency_weight=profile.lead_route_consistency_weight,
+        lead_inference_seed=profile.lead_inference_seed,
     )
 
 
