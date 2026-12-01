@@ -2,8 +2,10 @@
 
 import os
 import ast
+import json
 from pathlib import Path
 import sys
+import tempfile
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -354,6 +356,29 @@ def _check_legacy_utilities(root):
     assert command is right
 
 
+def _check_leaderboard_result():
+    with tempfile.TemporaryDirectory() as tmp:
+        routes, output = Path(tmp) / "routes.xml", Path(tmp) / "statistics.json"
+        routes.write_text('<routes><route id="0"/><route id="1"/></routes>', encoding="utf-8")
+        scores = {"score_composed": 40.0, "score_route": 50.0, "score_penalty": 0.8}
+        checkpoint = {"progress": [2, 2], "records": [{"status": "Completed"}, {"status": "Failed - Agent blocked"}],
+                      "global_record": {"scores": scores}}
+        result = {"entry_status": "Finished", "eligible": True, "_checkpoint": checkpoint}
+        output.write_text(json.dumps(result), encoding="utf-8")
+        b2d.validate_leaderboard_result(output, routes)
+        for invalid in ({**result, "entry_status": "Invalid"}, {**result, "eligible": False},
+                        {**result, "_checkpoint": {**checkpoint, "progress": [1, 2]}},
+                        {**result, "_checkpoint": {**checkpoint, "records": checkpoint["records"][:1]}},
+                        {**result, "_checkpoint": {**checkpoint, "global_record": {"scores": {}}}}):
+            output.write_text(json.dumps(invalid), encoding="utf-8")
+            try:
+                b2d.validate_leaderboard_result(output, routes)
+            except ValueError:
+                pass
+            else:
+                raise AssertionError("accepted incomplete or invalid leaderboard results")
+
+
 def main():
     root = Path(__file__).resolve().parents[2] / "Bench2Drive" / "bench2drive" / "leaderboard"
     base = _check_source_contract(root)
@@ -374,8 +399,9 @@ def main():
     _check_frame_to_control(base)
     _check_temporal_ring()
     _check_setup_runtime_options()
+    _check_leaderboard_result()
     print("PASS: B2D static sensors/calibration, JPEG RGB path, 20 Hz status/command, PID frames, "
-          "runtime frame/motion options, and 10-slot state ring")
+          "runtime frame/motion options, 10-slot state ring, and complete official score validation")
     print("CPU protocol regression only; no CARLA rollout or benchmark score was produced.")
 
 

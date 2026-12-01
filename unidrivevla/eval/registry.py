@@ -169,8 +169,11 @@ class SubprocessEvaluator:
             self.deferred = []
             return results
         queue = list(self.deferred)
-        if self.on_end and final_ckpt is not None and Path(final_ckpt).is_file():
-            queue.append((Path(final_ckpt), "final"))
+        if self.on_end:
+            if final_ckpt is None or not Path(final_ckpt).is_file():
+                results.append(("final", {"error": f"missing final evaluation checkpoint: {final_ckpt}"}))
+            else:
+                queue.append((Path(final_ckpt), "final"))
         for ckpt, tag in queue:
             self.submit(ckpt, tag)
             current = self.collect(block=True)
@@ -252,13 +255,28 @@ def fresh_eval_dir(root: Path, tag: str) -> Path:
             index += 1
 
 
-def average_row(csv_path: Path, expected_tokens: Sequence[str]) -> Dict[str, float]:
-    """Read one explicitly selected NAVSIM aggregate row; never fall back to expert-only averages."""
+def average_row(csv_path: Path, expected_tokens: Sequence[str], expected_scenes: Sequence[str]) -> Dict[str, float]:
+    """Read the selected NAVSIM aggregate after checking all requested scene results."""
     expected = tuple(str(token) for token in expected_tokens)
     if not expected or len(set(expected)) != len(expected):
         raise ValueError("NAVSIM aggregate row tokens must be a nonempty, unique sequence")
     with open(csv_path, newline="") as f:
         rows = list(csv.DictReader(f))
+    aggregates = {"average", "average_all_frames", "average_expert_frames", "pseudo_closed_loop",
+                  "extended_pdm_score_stage_one", "extended_pdm_score_stage_two", "extended_pdm_score_combined"}
+    if (not isinstance(expected_scenes, list) or not expected_scenes
+            or any(not isinstance(token, str) or not token or token in aggregates for token in expected_scenes)
+            or len(set(expected_scenes)) != len(expected_scenes)):
+        raise ValueError("NAVSIM coverage requires a nonempty, unique scene token list")
+    scenes = [(str(row.get("token", "")).strip(), row) for row in rows
+              if str(row.get("token", "")).strip() not in aggregates]
+    actual = {token for token, _ in scenes}
+    wanted = set(expected_scenes)
+    invalid = [token for token, row in scenes if str(row.get("valid", "")).strip().lower() not in ("true", "1")]
+    if actual != wanted or len(scenes) != len(actual) or invalid:
+        raise ValueError(f"NAVSIM scene coverage mismatch in {csv_path}: {len(wanted - actual)} missing, "
+                         f"{len(actual - wanted)} extra, {len(scenes) - len(actual)} duplicate, "
+                         f"{len(invalid)} invalid")
     selected = [row for row in rows if str(row.get("token", "")).strip() in expected]
     if len(selected) != 1:
         found = [str(row.get("token", "")).strip() for row in selected]

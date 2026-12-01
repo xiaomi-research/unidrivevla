@@ -293,9 +293,14 @@ def set_prefetch(runs: List[List[nn.Module]], distance: int) -> int:
     return edges
 
 
-def parallelize(model: nn.Module, args, ctx) -> nn.Module:
+def parallelize(model: nn.Module, args, ctx, *, inference: bool = False) -> nn.Module:
     """Returns the module to call for forward. For FSDP2 it is `model` itself, for DDP a wrapper."""
     model.to(ctx.device)
+    if inference and args.strategy == "ddp":
+        # Each rank strictly loaded the checkpoint already. Prediction needs no training cast or gradient reducer.
+        if args.compile:
+            compile_blocks(block_runs(model, args.fsdp_wrap_modules, replicated_params(model, args.replicate_frozen)))
+        return model
     model.register_forward_hook(expose_output)  # before FSDP2 / DDP register theirs, so it runs first
     replicated = replicated_params(model, args.replicate_frozen)
     # FSDP2 keeps fp32 master shards and computes in args.precision; under DDP the parameters are the compute

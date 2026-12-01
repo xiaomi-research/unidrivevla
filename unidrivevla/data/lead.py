@@ -210,6 +210,30 @@ def lead_loader(cfg, agent, split):
     from omegaconf import OmegaConf
 
     source_split = OmegaConf.select(cfg, f"lead.{split}_split") or split
+    if OmegaConf.select(cfg, "lead.infos_root"):
+        import os
+        from pathlib import Path
+        from unidrivevla.data.lead_pr10 import LeadPR10Dataset, read_action_stats
+
+        motion = bool(OmegaConf.select(cfg, "agent.with_motion", default=False))
+        stats_path = OmegaConf.select(cfg, "lead.trajectory_stats_path")
+        if motion:
+            if split == "train" or stats_path:
+                if not stats_path:
+                    raise ValueError("PR10 LEAD motion training requires lead.trajectory_stats_path")
+                read_action_stats(stats_path, with_motion=True)
+        expected_version = OmegaConf.select(cfg, "lead.infos_version")
+        if motion and split != "train" and expected_version == 14 and not os.environ.get("LEAD_INFOS_VERSION"):
+            expected_version = 15
+        return LeadPR10Dataset(
+            Path(cfg.lead.infos_root) / f"lead_infos_{source_split}.pkl",
+            cfg.lead.data_root, cfg.lead.map_infos,
+            cfg.lead.perturbation_probability if split == "train" else 0.0,
+            expected_infos_version=expected_version,
+            with_motion=motion,
+            appearance_probability=OmegaConf.select(cfg, "lead.appearance_probability", default=0.2)
+            if split == "train" else 0.0,
+        )
     dataset = ExternalCacheDataset(cfg.lead.cache_root, "lead", source_split)
     profile = getattr(agent, "profile", None)
     profiles = getattr(agent, "profiles", None)

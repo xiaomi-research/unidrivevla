@@ -238,6 +238,10 @@ def multidomain_loader(cfg, agent, split: str):
             raise KeyError(f"source {name!r} uses unknown loader {loader!r}")
         source_cfg = OmegaConf.create(OmegaConf.to_container(cfg, resolve=False))
         source_cfg = OmegaConf.merge(source_cfg, source.get("overrides") or {})
+        source_augment = source.get("augment", OmegaConf.select(source_cfg, "augment"))
+        if OmegaConf.is_config(source_augment):
+            source_augment = OmegaConf.create(OmegaConf.to_container(source_augment, resolve=True))
+        source_cfg.augment = source_augment
         profile = profiles[name] if isinstance(profiles[name], Profile) else Profile.from_config(profiles[name])
         source_cfg.profile = OmegaConf.create(profile.__dict__)
         source_cfg.data_loader = loader
@@ -261,6 +265,6 @@ def multidomain_loader(cfg, agent, split: str):
             raise ValueError(f"multidomain source {name!r} is empty for split {split!r}")
         names.append(name)
         weights.append(weight)
-        augments.append(source.get("augment"))
+        augments.append(source_augment)
         datasets.append(dataset)
     return MultiProfileDataset(datasets, names, weights, augments)

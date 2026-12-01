@@ -13,11 +13,30 @@ class OccLatentDecoder(nn.Module):
 
         if pretrained_vae_path:
             checkpoint = torch.load(pretrained_vae_path, map_location='cpu')
-            state_dict = checkpoint.get('state_dict', checkpoint)
-            new_state_dict = {k[4:] if k.startswith('vae.') else k: v for k, v in state_dict.items()}
-            if not new_state_dict:
-                new_state_dict = state_dict
-            self.vae.load_state_dict(new_state_dict, strict=False)
+            state_dict = checkpoint.get('state_dict', checkpoint) if isinstance(checkpoint, dict) else checkpoint
+            if not isinstance(state_dict, dict) or not state_dict:
+                raise ValueError(f"VAE checkpoint {pretrained_vae_path!r} does not contain a non-empty state_dict")
+            new_state_dict = {}
+            for k, v in state_dict.items():
+                key = str(k)
+                if key.startswith('module.'):
+                    key = key[len('module.'):]
+                if key.startswith('vae.'):
+                    key = key[len('vae.'):]
+                new_state_dict[key] = v
+            incompatible = self.vae.load_state_dict(new_state_dict, strict=False)
+            required_keys = {
+                key for key in self.vae.state_dict()
+                if key.startswith('decoder.') or key.startswith('class_embeds.')
+            }
+            missing_required = sorted(required_keys & set(incompatible.missing_keys))
+            matched = len(set(self.vae.state_dict()) - set(incompatible.missing_keys))
+            if matched == 0 or missing_required:
+                raise RuntimeError(
+                    f"OccWorld VAE checkpoint {pretrained_vae_path!r} failed decoder coverage check: "
+                    f"matched={matched}, missing_required={missing_required[:8]} "
+                    f"(total missing_required={len(missing_required)})"
+                )
 
         self.vae.eval()
         for param in self.vae.parameters():

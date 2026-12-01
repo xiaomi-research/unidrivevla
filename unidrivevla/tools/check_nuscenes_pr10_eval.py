@@ -141,7 +141,7 @@ class ReportSink:
 
 
 def _build_evaluator(root: Path, name="nuscenes_pr10", *, motion=False, include_segmentation=True,
-                     external_root=True, version="v1.0-trainval"):
+                     external_root=True, version="v1.0-trainval", mixed=False):
     pr10_root = root / "pr10"
     info_dir = root / "infos"
     data_root = root / "data"
@@ -166,6 +166,12 @@ def _build_evaluator(root: Path, name="nuscenes_pr10", *, motion=False, include_
         "dataloader": {"eval_batch_size": 1, "params": {"batch_size": 4, "num_workers": 0,
                                                            "pin_memory": False}},
     })
+    if mixed:
+        cfg.data_loader = "multidomain"
+        cfg.agent.profiles = {"nuscenes": {"name": "nuscenes", "frame": "lidar"}, "navsim": {"name": "navsim"}}
+        source = {"name": "nuscenes", "loader": "nuscenes", "overrides": {"nuscenes": {"info_dir": str(info_dir)}}}
+        cfg.multidomain = {"sources": [source, {"name": "navsim"}]}
+        cfg.nuscenes.info_dir = str(root / "unused-global-infos")
     with patch.dict(os.environ, env, clear=False):
         evaluator = build_evaluators(cfg, root / "run")[0]
     return evaluator
@@ -527,6 +533,11 @@ def _check_stage3_adapter_export():
     }
     out = policy({**features, "return_nuscenes_pr10_motion": True})
     row = out["nuscenes_pr10_motion"][0]
+    from unidrivevla.adapters.multidomain import MultiProfilePolicy
+    mixed = SimpleNamespace(training=False, with_motion=True)
+    mixed_out = MultiProfilePolicy._forward_single_profile(mixed, policy.head, policy.profile,
+                                                           {**features, "return_nuscenes_pr10_motion": True}, None, None)
+    assert torch.equal(mixed_out["nuscenes_pr10_motion"][0]["trajs_3d"], row["trajs_3d"])
     if tuple(row["trajs_3d"].shape) != (1, 6, 12, 2) or tuple(row["trajs_score"].shape) != (1, 6):
         raise AssertionError("Stage3 adapter export lost the six-mode, 12-step PR10 motion fields")
     if "nuscenes_pr10" in out:
@@ -548,6 +559,9 @@ def _check_stage3_motion_evaluator(root: Path):
 
     evaluator = _build_evaluator(root / "stage3", name="nuscenes_pr10_motion", motion=True,
                                  include_segmentation=False, external_root=False, version="v1.0-mini")
+    mixed = _build_evaluator(root / "mixed", name="nuscenes_pr10_motion", motion=True,
+                             include_segmentation=False, external_root=False, version="v1.0-mini", mixed=True)
+    assert Path(mixed.cfg.nuscenes.info_dir) == root / "mixed" / "infos"
     source = FakeSource()
     model = FakeMotionModel()
 
@@ -660,7 +674,7 @@ def _check_prediction_roundtrip_and_score(evaluator):
          patch("unidrivevla.adapters.isolated_evaluation_state", side_effect=lambda *_: nullcontext()), \
          patch.object(importlib.import_module("unidrivevla.distributed.parallelize"), "check_eval_loader"), \
          patch("unidrivevla.data.DevicePrefetcher", side_effect=pass_through_loader):
-        loader = evaluator.eval_loader(trainer)
+        evaluator.eval_loader(trainer)
         if source.target_calls:
             raise AssertionError(f"PR10 prediction loader built {source.target_calls} unused GT target sets")
         evaluator.during_training(trainer, None, "fixture")
@@ -764,17 +778,18 @@ def _check_prediction_roundtrip_and_score(evaluator):
         if flag not in command:
             raise AssertionError(f"PR10 scorer command is missing required asset argument {flag}")
 
-    evaluator.eval_loader = lambda _trainer: evaluator.make_eval_loader(
-        source, params, FakeContext())
-    with patch("unidrivevla.adapters.isolated_evaluation_state", side_effect=lambda *_: nullcontext()), \
-         patch.object(importlib.import_module("unidrivevla.distributed.parallelize"), "check_eval_loader"), \
-         patch("unidrivevla.data.DevicePrefetcher", side_effect=pass_through_loader):
-        evaluator.during_training(trainer, None, "missing-metric")
-    metric_payload = {key: value for key, value in complete.items() if key != "mAP_normal"}
-    with patch("unidrivevla.eval.nuscenes_pr10.subprocess.run", side_effect=fake_scorer):
-        bad = evaluator.finish(None)
-    if len(bad) != 1 or "error" not in bad[0][1]:
-        raise AssertionError(f"missing PR10 metric group was accepted: {bad}")
+    for tag, payload in (("missing-metric", {k: v for k, v in complete.items() if k != "mAP_normal"}),
+                         ("boolean-metric", {**complete, "mAP_normal": False})):
+        with patch("unidrivevla.adapters.isolated_evaluation_state", side_effect=lambda *_: nullcontext()), \
+             patch.object(importlib.import_module("unidrivevla.distributed.parallelize"), "check_eval_loader"), \
+             patch("unidrivevla.data.DevicePrefetcher", side_effect=pass_through_loader):
+            evaluator.during_training(trainer, None, tag)
+        metric_payload = payload
+        previous_calls = len(scorer_calls)
+        with patch("unidrivevla.eval.nuscenes_pr10.subprocess.run", side_effect=fake_scorer):
+            bad = evaluator.finish(None)
+        assert len(scorer_calls) == previous_calls + 1 and len(bad) == 1
+        assert bad[0][0] == tag and "did not return a finite mAP_normal" in bad[0][1].get("error", ""), bad
     sink = ReportSink()
     try:
         Trainer.report(sink, evaluator, bad, synchronize=False)

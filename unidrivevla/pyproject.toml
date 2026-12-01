@@ -35,6 +35,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+lead = ["imgaug==0.4.0"]
 flash = ["flash-attn==2.7.4.post1"]
 data = [
     "mmcv==1.7.2",
@@ -79,6 +80,7 @@ unidrivevla = [
     "tools/data_converter/map_utils/*.py",
     "scripts/train/*.sh",
     "scripts/infer/*.sh",
+    "scripts/infer/unidrivevla_lead_agent.py",
     "tools/*.py",
     "docs/*.md",
 ]

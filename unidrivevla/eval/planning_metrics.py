@@ -14,6 +14,8 @@ SECONDS = (1, 2, 3)
 EGO_WIDTH, EGO_LENGTH = 1.85, 4.084
 VEHICLE_CLASSES = set(range(14, 24))
 HUMAN_CLASSES = set(range(2, 9))
+# Native B2D det_classes indices: 0=car, 1=van, 2=truck, 3=bicycle, 7=pedestrian (excludes overhead signs/lights/cones).
+B2D_PHYSICAL_OBSTACLE_CLASSES = {0, 1, 2, 3, 7}
 
 
 def _numpy(value) -> np.ndarray:
@@ -300,8 +302,61 @@ def _b2d_eval_coll(pred: np.ndarray, gt: np.ndarray, occ: np.ndarray):
     return center, (pred_box & ~gt_box).astype(np.float64)
 
 
+def _b2d_physical_occupancy(main_boxes: np.ndarray, attrs: np.ndarray) -> np.ndarray:
+    """Physically consistent B2D obstacle raster using actual 0..8 B2D dynamic obstacle classes."""
+    import cv2
+
+    boxes = np.asarray(main_boxes, np.float64).reshape(-1, 9).copy()
+    attrs = np.asarray(attrs, np.float64).reshape(-1, 34)
+    boxes[:, [3, 4]] = boxes[:, [4, 3]]
+    seg = np.zeros((6, 200, 200), np.float64)
+    for i in range(len(boxes)):
+        cls = int(attrs[i, 27])
+        if cls not in B2D_PHYSICAL_OBSTACLE_CLASSES:
+            continue
+        mask = attrs[i, 12:18]
+        delta = attrs[i, :12].reshape(6, 2)
+        positions = boxes[i, None, :2] + np.cumsum(delta, axis=0)
+        yaws = boxes[i, 6] + np.cumsum(attrs[i, 28:34])
+        length, width = boxes[i, 4], boxes[i, 3]
+        for t in range(6):
+            if mask[t] != 1:
+                continue
+            x, y, yaw = positions[t, 0], positions[t, 1], yaws[t]
+            corners = np.array([[length / 2, -length / 2, -length / 2, length / 2],
+                                [width / 2, width / 2, -width / 2, -width / 2]])
+            c, s = np.cos(yaw), np.sin(yaw)
+            xy = np.array([[c, -s], [s, c]]) @ corners + np.array([[x], [y]])
+            cv_xy = np.stack([xy[0], -xy[1]], axis=-1)
+            cv_xy = np.round((cv_xy - np.array([-49.75, -49.75]) + 0.25) / 0.5).astype(np.int32)
+            cv2.fillPoly(seg[t], [cv_xy], 1.0)
+    return seg.astype(bool)
+
+
+def _b2d_physical_eval_coll(pred: np.ndarray, gt: np.ndarray, occ: np.ndarray):
+    """Exact world-to-grid alignment matching _b2d_occupancy (origin -> (100, 100), not legacy (49, 49))."""
+    center = np.zeros(len(pred), np.float64)
+    gt_box = _b2d_collision(gt, occ)
+    pred_box = _b2d_collision(pred, occ)
+    xx, yy = pred[:, 0], pred[:, 1]
+    col = np.round((xx + 49.75 + 0.25) / 0.5).astype(np.int64)
+    row = np.round((-yy + 49.75 + 0.25) / 0.5).astype(np.int64)
+    in_bounds = (row >= 0) & (row < 200) & (col >= 0) & (col < 200) & ~gt_box
+    center[in_bounds] = occ[np.arange(len(pred))[in_bounds], row[in_bounds], col[in_bounds]]
+    return center, (pred_box & ~gt_box).astype(np.float64)
+
+
 def _b2d(samples: Sequence[tuple]) -> Dict[str, float]:
-    totals = {f"plan_{metric}_{sec}s": 0.0 for metric in ("L2", "obj_col", "obj_box_col") for sec in SECONDS}
+    totals = {
+        f"plan_{metric}_{sec}s": 0.0
+        for metric in ("L2", "obj_col", "obj_box_col")
+        for sec in SECONDS
+    }
+    physical_totals = {
+        f"physical_{metric}_{sec}s": 0.0
+        for metric in ("obj_col", "obj_box_col")
+        for sec in SECONDS
+    }
     valid = 0
     for _token, pred, info in samples:
         gt, mask = _numpy(info["trajectory"])[:6, :2], _numpy(info["mask"]).reshape(-1)[:6]
@@ -310,6 +365,7 @@ def _b2d(samples: Sequence[tuple]) -> Dict[str, float]:
             axes = _numpy(info["axes"])
             pred, gt = _to_lidar(pred, axes), _to_lidar(gt, axes)
             occ = _b2d_occupancy(info["planning_boxes"], info["planning_attr"])
+            phys_occ = _b2d_physical_occupancy(info["planning_boxes"], info["planning_attr"])
             valid += 1
             for sec in SECONDS:
                 steps = 2 * sec
@@ -317,10 +373,14 @@ def _b2d(samples: Sequence[tuple]) -> Dict[str, float]:
                 center, box = _b2d_eval_coll(pred[:steps], gt[:steps], occ[:steps])
                 totals[f"plan_obj_col_{sec}s"] += float(center.mean())
                 totals[f"plan_obj_box_col_{sec}s"] += float(box.mean())
+                p_center, p_box = _b2d_physical_eval_coll(pred[:steps], gt[:steps], phys_occ[:steps])
+                physical_totals[f"physical_obj_col_{sec}s"] += float(p_center.mean())
+                physical_totals[f"physical_obj_box_col_{sec}s"] += float(p_box.mean())
     out: Dict[str, float] = {"samples": len(samples), "valid_samples": valid}
     if not valid:
         return out
     out.update({f"b2d/{key}": value / valid for key, value in totals.items()})
+    out.update({f"b2d/{key}": value / valid for key, value in physical_totals.items()})
     return out
 
 

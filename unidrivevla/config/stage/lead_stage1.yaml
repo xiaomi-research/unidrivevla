@@ -3,11 +3,25 @@
 # 16 GPU x batch 16 x accum 2 = 512.
 agent:
   with_motion: false
+  weight_decay: 0.01
+  warmup_steps: 1000           # MMCV warmup_iters, in data micro-batches for this profile
+  warmup_start: 0.01
+  min_lr_ratio: 0.05
   lr: 2.0e-4
   train_vlm: true
+  attn_implementation: eager
 train:
   max_epochs: 3
   global_batch: 512
+  skip_validation: true          # PR10 Stage 1 default uses LEAD_VAL_RATIO=0
+evaluator:
+  on_end: false
+augment:
+  geometry: {flip_p: 0.0, rotate_deg: 0.0, rng_mode: reference_numpy}
 dataloader:
+  sequence_split: 1              # PR 10 lead_split_group = 1; preserve adjacent frames for temporal cache
   params:
     batch_size: 16
+    num_workers: 2
+    pin_memory: false
+    persistent_workers: false

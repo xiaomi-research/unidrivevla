@@ -217,10 +217,11 @@ def to_lidar(points: np.ndarray, world2lidar: np.ndarray) -> np.ndarray:
 
 class Bench2DriveSource(Dataset):
     def __init__(self, info_path: str, map_path: str, data_root: str, map_types, bev_filter: bool = False,
-                 det_classes=B2D_DET_CLASSES, frame: str = "ego"):
+                 det_classes=B2D_DET_CLASSES, frame: str = "ego", *, main_camera_order: bool = False):
         if frame not in ("ego", "lidar"):
             raise ValueError(f"Bench2Drive frame must be 'ego' or 'lidar', got {frame!r}")
         self.frame = frame
+        self.main_camera_order = main_camera_order
         with open(info_path, "rb") as f:
             self.infos = pickle.load(f)
         with open(map_path, "rb") as f:
@@ -350,7 +351,7 @@ class Bench2DriveSource(Dataset):
             other = self.neighbour(index, step)
             earliest = self.relative_pose(info, other) if other is not None else earliest
             history.insert(0, earliest)
-        return {
+        features = {
             "cameras": cameras,
             "history_trajectory": np.stack(history + [np.zeros(3, np.float32)]),
             "ego_velocity": np.asarray(info["ego_vel"], np.float32),
@@ -363,6 +364,9 @@ class Bench2DriveSource(Dataset):
             "coordinate_frame": self.frame,
             "native_to_ego": self.axes(info) if self.frame == "lidar" else np.eye(4),
         }
+        if self.main_camera_order:
+            features["camera_augmentation_order"] = [CAMERAS[key] for key in info["sensors"] if key in CAMERAS]
+        return features
 
     def trajectory(self, index: int, frame: Optional[str] = None):
         """Absolute poses whose steps are get_ego_temporal_trajs' offsets."""
@@ -582,4 +586,5 @@ def bench2drive_loader(cfg, agent, split: str):
                              os.path.join(source.info_dir, "b2d_map_infos.pkl"), source.data_root,
                              OmegaConf.select(source, "map_types") or ["Broken", "Solid", "SolidSolid", "Center"],
                              bev_filter=split != "train", det_classes=profile.det_classes if profile else B2D_DET_CLASSES,
-                             frame=frame)
+                             frame=frame, main_camera_order=(split == "train" and
+                                 OmegaConf.select(cfg, "augment.geometry.rng_mode") == "reference_numpy"))

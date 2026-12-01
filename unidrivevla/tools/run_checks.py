@@ -14,8 +14,8 @@ CHECKS = ("checkpoint", "resume", "master_adamw", "vqa", "task_schedule", "targe
           "external_eval", "eval_schedule", "b2d_closedloop", "insulation", "attention_contract", "run_paths",
           "eval_failures", "native_sources", "native_policy", "sequences", "motion_decoder", "optional_attention",
           "gradient_reduction", "release_recipes", "release_sample_loss", "navsim_occ_loader", "navsim_scores",
-          "coc_link", "peft_trainability", "lead_closedloop", "lead_entrypoints", "nuscenes_pr10_eval",
-          "nusc_training_losses", "nuscenes_anchors", "nuscenes_pr10_rng")
+          "coc_link", "peft_trainability", "lead_pr10", "lead_flow_route", "lead_closedloop", "lead_entrypoints",
+          "nuscenes_pr10_eval", "nusc_training_losses", "nuscenes_anchors", "nuscenes_pr10_rng", "review_fixes")
 
 
 def main():

@@ -327,6 +327,10 @@ class UnifiedPerceptionDecoder(BaseModule):
         num_temp_anchor_cumsum = np.cumsum([0, temp_det_n, temp_map_n, temp_ego_n]).tolist()
 
         with_temp = (temp_det_feat is not None)
+        temporal_valid_mask = (
+            getattr(self.det_instance_bank, "mask", None)
+            if with_temp and self.det_instance_bank is not None else None
+        )
 
         instance_feature = None
         anchor_embed = None
@@ -418,6 +422,7 @@ class UnifiedPerceptionDecoder(BaseModule):
 
             elif op == "temp_gnn":
                 if self.layers[i] is not None and with_temp:
+                    previous_instance_feature = instance_feature
                     instance_feature = self.layers[i](
                         query=instance_feature,
                         key=temp_instance_feature,
@@ -429,6 +434,12 @@ class UnifiedPerceptionDecoder(BaseModule):
                         fc_before=self.fc_before,
                         fc_after=self.fc_after,
                     )
+                    if temporal_valid_mask is not None:
+                        instance_feature = torch.where(
+                            temporal_valid_mask[:, None, None].to(device=instance_feature.device),
+                            instance_feature,
+                            previous_instance_feature,
+                        )
 
             elif op == "gnn":
                 if self.layers[i] is not None:
@@ -588,6 +599,7 @@ class UnifiedPerceptionDecoder(BaseModule):
             temp_ego_anchor_embed=temp_ego_anchor_embed,
             temp_map_points_embed=temp_map_points_embed if 'temp_map_points_embed' in locals() else None,
             with_temp=with_temp,
+            temporal_valid_mask=temporal_valid_mask,
             num_temp_anchor_cumsum=num_temp_anchor_cumsum,
             metas=metas,
             feature_maps=feature_maps,
@@ -665,6 +677,7 @@ class UnifiedPerceptionDecoder(BaseModule):
         temp_ego_anchor_embed = c.get('temp_ego_anchor_embed', None)
         temp_map_points_embed = c.get('temp_map_points_embed', None)
         with_temp             = c.get('with_temp', False)
+        temporal_valid_mask   = c.get('temporal_valid_mask', None)
         num_temp_anchor_cumsum = c.get('num_temp_anchor_cumsum', [0, 0, 0, 0])
 
         det_cls_list, det_pred_list, det_qt_list = [], [], []
@@ -783,6 +796,7 @@ class UnifiedPerceptionDecoder(BaseModule):
 
             elif op == "temp_gnn":
                 if self.layers[i] is not None and with_temp and temp_instance_feature is not None:
+                    previous_instance_feature = instance_feature
                     instance_feature = self.layers[i](
                         query=instance_feature,
                         key=temp_instance_feature,
@@ -794,6 +808,12 @@ class UnifiedPerceptionDecoder(BaseModule):
                         fc_before=self.fc_before,
                         fc_after=self.fc_after,
                     )
+                    if temporal_valid_mask is not None:
+                        instance_feature = torch.where(
+                            temporal_valid_mask[:, None, None].to(device=instance_feature.device),
+                            instance_feature,
+                            previous_instance_feature,
+                        )
 
             elif op == "gnn":
                 if self.layers[i] is not None:
@@ -999,6 +1019,7 @@ class UnifiedPerceptionDecoder(BaseModule):
         map_zero = output_zero(all_map_cls, all_map_pred, all_map_qt)
         ego_zero = output_zero(all_ego_status)
 
+        det_valid_rows = None
         if "det" in self.task_select and self.loss_det_cls is not None:
             det_output = {
                 'classification': all_det_cls,
@@ -1009,13 +1030,18 @@ class UnifiedPerceptionDecoder(BaseModule):
             gt_labels = data.get('gt_labels_3d')
             if gt_boxes is not None and gt_labels is not None:
                 indices = valid_rows('det')
+                det_valid_rows = indices
                 if indices is not None:
                     det_output = select_outputs(det_output, indices)
                     gt_labels, gt_boxes = select_batch(gt_labels, indices), select_batch(gt_boxes, indices)
                 det_losses = (self._compute_det_loss(det_output, gt_labels, gt_boxes)
                               if indices is None or indices else None)
                 if det_losses is None:
-                    for i in range(len(all_det_cls)):
+                    if self.det_sampler is not None:
+                        self.det_sampler.indices = []
+                    for i, pred_layer in enumerate(all_det_pred):
+                        # Keep per-layer distributed all_reduce in lockstep with ranks that have valid rows.
+                        reduce_mean(zero.new_tensor(0.0, dtype=pred_layer.dtype))
                         losses[f'det_loss_cls_{i}'] = det_zero
                         losses[f'det_loss_box_{i}'] = det_zero
                         losses[f'det_loss_cns_{i}'] = det_zero
@@ -1023,6 +1049,7 @@ class UnifiedPerceptionDecoder(BaseModule):
                 else:
                     losses.update(det_losses)
             else:
+                det_valid_rows = []
                 for i in range(len(all_det_cls)):
                     losses[f'det_loss_cls_{i}'] = det_zero
                     losses[f'det_loss_box_{i}'] = det_zero
@@ -1045,7 +1072,9 @@ class UnifiedPerceptionDecoder(BaseModule):
                 map_losses = (self._compute_map_loss(map_output, gt_map_labels, gt_map_pts)
                               if indices is None or indices else None)
                 if map_losses is None:
-                    for i in range(len(all_map_cls)):
+                    for i, pred_layer in enumerate(all_map_pred):
+                        # Keep per-layer distributed all_reduce in lockstep with ranks that have valid rows.
+                        reduce_mean(zero.new_tensor(0.0, dtype=pred_layer.dtype))
                         losses[f'map_loss_cls_{i}'] = map_zero
                         losses[f'map_loss_line_{i}'] = map_zero
                 else:
@@ -1087,6 +1116,19 @@ class UnifiedPerceptionDecoder(BaseModule):
 
             indices = valid_rows('motion', ('det',))
             if gt_agent_trajs is not None and gt_agent_masks is not None and (indices is None or indices):
+                cached_det_indices = self.det_sampler.indices
+                if indices is not None or det_valid_rows is not None:
+                    target_rows = list(range(batch_size)) if indices is None else indices
+                    source_rows = list(range(batch_size)) if det_valid_rows is None else det_valid_rows
+                    if cached_det_indices is None or len(cached_det_indices) != len(source_rows):
+                        raise RuntimeError(
+                            f"detection assignment cache length ({None if cached_det_indices is None else len(cached_det_indices)}) "
+                            f"does not match valid detection rows ({len(source_rows)})"
+                        )
+                    det_row_pos = {row: pos for pos, row in enumerate(source_rows)}
+                    motion_det_indices = [cached_det_indices[det_row_pos[row]] for row in target_rows]
+                else:
+                    motion_det_indices = cached_det_indices
                 if indices is not None:
                     motion_cls_all = [select_batch(layer, indices) for layer in motion_cls_all]
                     motion_reg_all = [select_batch(layer, indices) for layer in motion_reg_all]
@@ -1095,6 +1137,7 @@ class UnifiedPerceptionDecoder(BaseModule):
                 motion_loss = self._compute_motion_loss(
                     motion_cls_all, motion_reg_all,
                     gt_agent_trajs, gt_agent_masks,
+                    det_indices=motion_det_indices,
                 )
                 losses['loss_motion'] = motion_loss
             else:
@@ -1209,9 +1252,9 @@ class UnifiedPerceptionDecoder(BaseModule):
                 losses[f'map_loss_line_{i}'] = reg_losses
         return losses
 
-    def _compute_motion_loss(self, cls_list, reg_list, gt_trajs, gt_masks):
+    def _compute_motion_loss(self, cls_list, reg_list, gt_trajs, gt_masks, det_indices=None):
         total_loss = torch.tensor(0.0, device=cls_list[0].device, dtype=cls_list[0].dtype)
-        motion_cache = {"indices": self.det_sampler.indices}
+        motion_cache = {"indices": self.det_sampler.indices if det_indices is None else det_indices}
 
         for m_cls, m_reg in zip(cls_list, reg_list):
             cls_t, cls_w, best_reg, reg_t, reg_w, num_pos = self.motion_sampler.sample(

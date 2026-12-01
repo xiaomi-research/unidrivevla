@@ -1,0 +1,10 @@
+# @package _global_
+# PR10's 9-epoch LEAD continuation loads the Stage 2 weights with a fresh optimizer and scheduler.
+defaults:
+  - lead_stage2
+  - _self_
+
+agent:
+  checkpoint_path: ${oc.env:STAGE2_CHECKPOINT}
+train:
+  max_epochs: 9

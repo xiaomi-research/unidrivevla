@@ -445,23 +445,39 @@ def preprocess(folder_list, idx, tmp_dir, train_or_val):
         pickle.dump(final_data, f)
 
 def generate_infos(folder_list, workers, train_or_val, tmp_dir):
+    import tempfile
+
     folder_num = len(folder_list)
     devide_list = [(folder_num // workers) * i for i in range(workers)]
     devide_list.append(folder_num)
-    for i in range(workers):
-        sub_folder_list = folder_list[devide_list[i]:devide_list[i + 1]]
-        process = multiprocessing.Process(target=preprocess, args=(sub_folder_list, i, tmp_dir, train_or_val))
-        process.start()
-        process_list.append(process)
-    for i in range(workers):
-        process_list[i].join()
-    union_data = []
-    for i in range(workers):
-        with open(join(OUT_DIR, tmp_dir, 'b2d_infos_' + train_or_val + '_' + str(i) + '.pkl'), 'rb') as f:
-            data = pickle.load(f)
-        union_data.extend(data)
-    with open(join(OUT_DIR, 'b2d_infos_' + train_or_val + '.pkl'), 'wb') as f:
+    base_tmp = join(OUT_DIR, tmp_dir)
+    os.makedirs(base_tmp, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix=f"b2d_{train_or_val}_", dir=base_tmp) as run_dir:
+        run_tmp_rel = os.path.relpath(run_dir, OUT_DIR)
+        processes = []
+        for i in range(workers):
+            sub_folder_list = folder_list[devide_list[i]:devide_list[i + 1]]
+            process = multiprocessing.Process(target=preprocess, args=(sub_folder_list, i, run_tmp_rel, train_or_val))
+            process.start()
+            processes.append(process)
+        failed = []
+        for i, process in enumerate(processes):
+            process.join()
+            if process.exitcode != 0:
+                failed.append((i, process.exitcode))
+        if failed:
+            raise RuntimeError(f"Bench2Drive converter worker(s) failed for split {train_or_val!r}: {failed}")
+        union_data = []
+        for i in range(workers):
+            shard_path = join(run_dir, 'b2d_infos_' + train_or_val + '_' + str(i) + '.pkl')
+            with open(shard_path, 'rb') as f:
+                data = pickle.load(f)
+            union_data.extend(data)
+    final_path = join(OUT_DIR, 'b2d_infos_' + train_or_val + '.pkl')
+    tmp_final = final_path + '.tmp'
+    with open(tmp_final, 'wb') as f:
         pickle.dump(union_data, f)
+    os.replace(tmp_final, final_path)
 
 
 if __name__ == "__main__":

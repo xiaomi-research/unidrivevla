@@ -3,6 +3,7 @@
 import argparse
 import json
 import logging
+import os
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 import torch
@@ -11,7 +12,9 @@ from hydra.utils import instantiate
 from omegaconf import OmegaConf
 
 from unidrivevla.adapters import initialize_for_inference, load_checkpoint_agent_config
-from unidrivevla.closedloop.neuro_ncap import canonical_input, trajectory_to_ncap
+from unidrivevla.closedloop.neuro_ncap import (
+    NCAP_HORIZON, NCAP_POSE_INTERVAL_S, auxiliary_to_ncap, canonical_input, trajectory_to_ncap,
+)
 from unidrivevla.closedloop.runtime import PolicyRuntime
 
 LOG = logging.getLogger("unidrivevla.serve")
@@ -21,10 +24,60 @@ PACKAGE = Path(__file__).resolve().parent
 def _validate_lead_profile(config):
     # LEAD cache v1 used 6x0.5s; weights alone cannot prove the 8x0.25s online contract.
     expected = OmegaConf.load(PACKAGE / "config" / "profile" / "lead.yaml")
-    for key in ("name", "frame", "horizon", "pose_interval", "cameras", "view_tokens", "commands", "status_layout"):
+    for key in ("name", "frame", "horizon", "pose_interval", "cameras", "view_tokens", "commands", "status_layout",
+                "image_hw", "prompt_style"):
         value = OmegaConf.select(config, key)
         if value != expected[key]:
             raise ValueError(f"LEAD checkpoint profile {key!r} must be {expected[key]!r}, got {value!r}")
+    route_mode = OmegaConf.select(config, "lead_route_mode", default="regression")
+    if route_mode not in ("regression", "flow_matching"):
+        raise ValueError(f"LEAD checkpoint profile 'lead_route_mode' must be 'regression' or 'flow_matching', got {route_mode!r}")
+
+
+def _relocate_missing_assets(agent_cfg, explicit_vlm_path=None):
+    """Allow relocated VLM and anchor directories via environment variables when saved training paths do not exist."""
+    if not explicit_vlm_path and not Path(str(agent_cfg.vlm_path)).is_dir():
+        env_vlm = os.environ.get("UNIDRIVE_VLM_PATH") or os.environ.get("VLM_PRETRAINED_PATH")
+        if env_vlm and Path(env_vlm).is_dir():
+            LOG.info("relocating missing checkpoint vlm_path %s -> %s", agent_cfg.vlm_path, env_vlm)
+            agent_cfg.vlm_path = str(env_vlm)
+    profiles = agent_cfg.profiles.values() if "profiles" in agent_cfg else (agent_cfg.profile,)
+    for prof in profiles:
+        name = str(OmegaConf.select(prof, "name") or "")
+        frame = str(OmegaConf.select(prof, "frame") or "ego")
+        anchors_dir = OmegaConf.select(prof, "anchors_dir")
+        if anchors_dir and not Path(str(anchors_dir)).is_dir():
+            candidates = []
+            if name == "lead":
+                root = os.environ.get("UNIDRIVE_LEAD_ANCHORS_ROOT")
+                if root:
+                    candidates.append(Path(root))
+            elif frame == "lidar" and name in {"nuscenes", "b2d"}:
+                root = os.environ.get("UNIDRIVE_NATIVE_ANCHORS_ROOT")
+                if root:
+                    candidates.extend((Path(root) / "native" / name, Path(root) / name))
+            else:
+                root = os.environ.get("UNIDRIVE_ANCHORS_ROOT")
+                if root:
+                    candidates.append(Path(root) / name)
+            for candidate in candidates:
+                if candidate.is_dir():
+                    LOG.info("relocating missing anchors_dir for %s: %s -> %s", name, anchors_dir, candidate)
+                    prof.anchors_dir = str(candidate)
+                    anchors_dir = str(candidate)
+                    break
+        motion_anchor = OmegaConf.select(prof, "motion_anchor_path")
+        if motion_anchor and not Path(str(motion_anchor)).is_file():
+            candidates = []
+            if name == "lead" and os.environ.get("LEAD_MOTION_ANCHOR"):
+                candidates.append(Path(os.environ["LEAD_MOTION_ANCHOR"]))
+            if anchors_dir:
+                candidates.append(Path(str(anchors_dir)) / Path(str(motion_anchor)).name)
+            for candidate in candidates:
+                if candidate.is_file():
+                    LOG.info("relocating missing motion_anchor_path for %s: %s -> %s", name, motion_anchor, candidate)
+                    prof.motion_anchor_path = str(candidate)
+                    break
 
 
 def load_runtime(profile="nuscenes", checkpoint=None, device="cuda", with_motion=None, vlm_path=None,
@@ -33,8 +86,10 @@ def load_runtime(profile="nuscenes", checkpoint=None, device="cuda", with_motion
         raise ValueError(f"unknown profile {profile!r}; choose nuscenes, b2d, navsim, or lead")
     if checkpoint_frame not in (None, "ego", "lidar"):
         raise ValueError("checkpoint_frame must be null, 'ego', or 'lidar'")
-    if profile in {"navsim", "lead"} and checkpoint_frame == "lidar":
-        raise ValueError(f"{profile.upper()} checkpoints use the ego frame")
+    if profile == "navsim" and checkpoint_frame == "lidar":
+        raise ValueError("NAVSIM checkpoints use the ego frame")
+    if profile == "lead" and checkpoint_frame == "ego":
+        raise ValueError("PR10 LEAD checkpoints use native Sparse4D LiDAR axes for perception")
     if not checkpoint or not Path(checkpoint).is_file():
         raise FileNotFoundError(f"inference requires an existing checkpoint file: {checkpoint!r}")
     metadata = load_checkpoint_agent_config(checkpoint)
@@ -83,14 +138,21 @@ def load_runtime(profile="nuscenes", checkpoint=None, device="cuda", with_motion
         agent_cfg = OmegaConf.load(PACKAGE / "config" / "agent" / "unidrivevla.yaml")
         agent_cfg.profile = profile_cfg
         agent_cfg.with_motion = bool(with_motion)
+        if profile_name == "nuscenes" and with_motion:
+            agent_cfg.profile.inference_attn_impl = "sdpa"  # raw main 2B Stage 2 omits native config metadata
         if checkpoint_frame is not None:
             agent_cfg.checkpoint_frame = checkpoint_frame
+    if profile == "nuscenes":
+        active_profile = agent_cfg.profiles[profile] if "profiles" in agent_cfg else agent_cfg.profile
+        # Closed-loop requests need their own command even when main's prompt behavior was saved in training.
+        active_profile.official_command_text = False
     agent_cfg.checkpoint_path = str(checkpoint)
     agent_cfg.train_vlm = False
     agent_cfg.gradient_checkpointing = False
     if vlm_path:
         agent_cfg.vlm_path = str(vlm_path)
     OmegaConf.resolve(agent_cfg)
+    _relocate_missing_assets(agent_cfg, explicit_vlm_path=vlm_path)
     if not Path(agent_cfg.vlm_path).is_dir():
         raise FileNotFoundError(f"Qwen3-VL model directory does not exist: {agent_cfg.vlm_path}")
     # Checkpoint metadata is data: never recursively instantiate a nested _target_ from it.
@@ -147,14 +209,17 @@ def _handler(runtime):
                     raise ValueError("incomplete HTTP request body")
                 request = json.loads(raw, object_pairs_hook=_unique_object)
                 inputs = canonical_input(request)
-                trajectory = runtime.predict(**inputs)
-                return self._json(200, {"trajectory": trajectory_to_ncap(trajectory), "aux_outputs": {}})
             except (ValueError, TypeError, KeyError, json.JSONDecodeError) as exc:
                 return self._json(400, {"error": str(exc)})
+            try:
+                plan, detections = runtime.predict(**inputs, return_detections=True)
+                trajectory = trajectory_to_ncap(plan)
+                auxiliary = auxiliary_to_ncap(detections, runtime.profile, request["calibration"]["lidar2ego"])
             except Exception:
                 LOG.exception("NeuroNCAP inference failed")
                 runtime.reset()
                 return self._json(500, {"error": "inference failed; reset the model node before retrying"})
+            return self._json(200, {"trajectory": trajectory, "aux_outputs": auxiliary})
 
     return NeuroNCAPHandler
 
@@ -162,6 +227,8 @@ def _handler(runtime):
 def serve(runtime, host="0.0.0.0", port=9000):
     if runtime.profile.name != "nuscenes":
         raise ValueError("NeuroNCAP's calibrated six-camera protocol requires the nuscenes profile")
+    if (runtime.profile.horizon, runtime.profile.pose_interval) != (NCAP_HORIZON, NCAP_POSE_INTERVAL_S):
+        raise ValueError(f"NeuroNCAP requires {NCAP_HORIZON} waypoints at {NCAP_POSE_INTERVAL_S:g} s intervals")
     server = HTTPServer((host, int(port)), _handler(runtime))
     LOG.info("NeuroNCAP Model Node listening on %s:%d", host, port)
     try:

@@ -82,8 +82,17 @@ class NuScenesPR10Evaluator(OpenLoopEvaluator):
     use_model_init_dtypes = True
 
     def __init__(self, cfg, section, output_dir: Path):
-        if OmegaConf.select(cfg, "data_loader") != "nuscenes":
-            raise ValueError("nuscenes_pr10 requires data=nuscenes")
+        loader = OmegaConf.select(cfg, "data_loader")
+        if loader == "multidomain":
+            sources = OmegaConf.select(cfg, "multidomain.sources") or []
+            matching = [s for s in sources if s.get("name") == "nuscenes" and s.get("loader", "nuscenes") == "nuscenes"]
+            if len(matching) != 1 or OmegaConf.select(cfg, "agent.profiles.nuscenes") is None:
+                raise ValueError("mixed PR10 scoring requires the configured nuScenes source and policy profile")
+            # The scorer and its prediction loader must read the same nuScenes paths as that source.
+            cfg = OmegaConf.merge(OmegaConf.create(OmegaConf.to_container(cfg, resolve=False)),
+                                  matching[0].get("overrides") or {})
+        elif loader != "nuscenes":
+            raise ValueError("nuscenes_pr10 requires a nuScenes data source")
         self.version = str(OmegaConf.select(cfg, "nuscenes.version", default="v1.0-trainval"))
         if self.version not in ("v1.0-trainval", "v1.0-mini"):
             raise ValueError("PR10 nuScenes evaluators support v1.0-trainval or v1.0-mini")
@@ -231,7 +240,8 @@ class NuScenesPR10Evaluator(OpenLoopEvaluator):
                     validate_motion_metric_coverage(metrics, coverage["classes"])
                 else:
                     for key in ("img_bbox_NuScenes/NDS", "img_bbox_NuScenes/amota", "mAP_normal", "L2", "ego_status/mae"):
-                        if not isinstance(metrics.get(key), (int, float)) or not math.isfinite(metrics[key]):
+                        value = metrics.get(key)
+                        if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
                             raise ValueError(f"PR10 scorer did not return a finite {key}")
                 self.results.append((tag, metrics))
             except Exception as exc:

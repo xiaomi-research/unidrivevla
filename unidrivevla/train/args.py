@@ -15,6 +15,7 @@ class TrainArgs:
     prefetch_distance: int = 1
     compile: bool = True
     activation_checkpointing: List[str] = field(default_factory=list)
+    offload_saved_tensors: bool = False  # move saved forward activations to host RAM until backward
     activation_checkpointing_layers: Optional[int] = None  # recompute only the first N matches (None: all)
     ddp_bucket_cap_mb: int = 25
     ddp_find_unused_parameters: bool = False
@@ -60,6 +61,8 @@ class TrainArgs:
         return cls(**values)
 
     def validate(self, world_size: int) -> None:
+        if type(self.offload_saved_tensors) is not bool:
+            raise ValueError("train.offload_saved_tensors must be a boolean")
         if self.strategy not in ("fsdp", "ddp"):
             raise ValueError(f"train.strategy must be fsdp or ddp, got {self.strategy!r}")
         if self.precision not in ("bf16", "fp32", "native"):

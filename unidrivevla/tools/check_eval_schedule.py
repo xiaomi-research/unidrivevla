@@ -28,10 +28,55 @@ class GuardOnlyFSDP(FSDPModule, torch.nn.Module):
     """Exercise only the collective guard; no parameters are sharded and no forward is run."""
 
 
+class Frames(torch.utils.data.Dataset):
+    def __init__(self, duplicate=False):
+        self.duplicate = duplicate
+
+    def __len__(self):
+        return 5
+
+    def __getitem__(self, i):
+        token = "same" if self.duplicate else str(i)
+        return {"value": torch.tensor(i)}, {}, token
+
+
+class Trajectories(torch.nn.Module):
+    def __init__(self, broken=None):
+        super().__init__()
+        self.broken = broken
+
+    def forward(self, features):
+        values = features["value"].float().reshape(-1, 1, 1).expand(-1, 2, 3).clone()
+        if self.broken == "short":
+            values = values[:0]
+        if self.broken == "nan":
+            values[0, 0, 1] = float("nan")
+        return {"pred_traj": values}
+
+
 def rank_check(rank, rendezvous):
     dist.init_process_group("gloo", init_method="file://" + rendezvous, rank=rank, world_size=2)
     try:
-        ctx = SimpleNamespace(world_size=2, gloo_group=lambda: dist.group.WORLD)
+        ctx = SimpleNamespace(world_size=2, rank=rank, is_main=rank == 0, device=torch.device("cpu"),
+                              gloo_group=lambda: dist.group.WORLD)
+        from unidrivevla.adapters import predict
+        from unidrivevla.data.registry import make_loader
+        for pad in (False, True):
+            loader = make_loader(Frames(), {"batch_size": 2}, False, rank, 2, pad_eval=pad)
+            if pad:
+                assert len(loader) == 2
+            rows = predict(Trajectories(), loader, ctx, steps=2)
+            if rank == 0:
+                assert set(rows) == {str(i) for i in range(5)}
+        for case in ("short", "nan", "duplicate"):
+            data = Frames(duplicate=case == "duplicate")
+            loader = make_loader(data, {"batch_size": 2}, False, rank, 2, pad_eval=True)
+            try:
+                predict(Trajectories(case if rank == 1 else None), loader, ctx, steps=2)
+            except ValueError as exc:
+                assert any(s in str(exc) for s in ("shape", "finite", "repeated")), exc
+            else:
+                raise AssertionError(f"rank {rank} accepted {case} predictions")
         # FSDPModule.__new__ deliberately constructs the original class; fully_shard assigns the mixed class.
         model = torch.nn.Module()
         model.__class__ = GuardOnlyFSDP

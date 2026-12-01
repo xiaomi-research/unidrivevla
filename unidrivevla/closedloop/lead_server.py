@@ -12,7 +12,7 @@ from unidrivevla.closedloop.lead_protocol import (
     LEAD_TEMPORAL_RING_SIZE,
     MAX_REQUEST_BYTES,
     decode_request,
-    encode_trajectory,
+    encode_plan,
 )
 from unidrivevla.serve import load_runtime
 
@@ -71,8 +71,7 @@ def _handler(runtime):
                     raise ValueError("incomplete LEAD request body")
                 request = json.loads(raw, object_pairs_hook=_unique_object, parse_constant=_reject_json_constant)
                 inputs = decode_request(request)
-                trajectory = runtime.predict(**inputs)
-                return self._json(200, encode_trajectory(trajectory))
+                return self._json(200, encode_plan(runtime.predict(**inputs)))
             except (ValueError, TypeError, KeyError, json.JSONDecodeError) as exc:
                 return self._error(400, str(exc))
             except Exception:
@@ -84,9 +83,9 @@ def _handler(runtime):
 
 
 def serve(runtime, host="127.0.0.1", port=9001):
-    if (runtime.profile.name != "lead" or runtime.profile.horizon != 8
-            or runtime.profile.pose_interval != LEAD_POSE_INTERVAL_S):
-        raise ValueError("LEAD RPC requires the LEAD 4 Hz profile with an 8-step, 2-second plan")
+    if (runtime.profile.name != "lead" or getattr(runtime.profile, "prompt_style", None) != "lead_pr10"
+            or runtime.profile.horizon != 8 or runtime.profile.pose_interval != LEAD_POSE_INTERVAL_S):
+        raise ValueError("LEAD RPC requires a PR10 LEAD checkpoint with three cameras and an 8-step 4 Hz plan")
     if host != "localhost":
         try:
             loopback = ipaddress.ip_address(host).is_loopback

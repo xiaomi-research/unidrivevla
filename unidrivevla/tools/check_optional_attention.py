@@ -31,7 +31,7 @@ def _check_profile_hf_backends():
         "nuscenes": "flash_attention_2",
         "b2d": "flash_attention_2",
         "navsim": "sdpa",
-        "lead": "sdpa",
+        "lead": "flash_attention_2",  # PR10 selects this backend for the vision tower.
     }
     for name, backend in expected.items():
         cfg = OmegaConf.to_container(OmegaConf.load(ROOT / "unidrivevla" / "config" / "profile" / f"{name}.yaml"),

@@ -63,6 +63,7 @@ class Profile:
     reverse_classes: List[str] = field(default_factory=list)  # yaw and yaw + pi are both right (cls_allow_reverse)
     yawless_classes: List[str] = field(default_factory=list)  # no yaw regression (cls_wise_reg_weights)
     motion_anchor_encoder: Optional[str] = None  # legacy default is SparseBox3DEncoder; Stage3 PR10 selects sine
+    motion_anchor_path: Optional[str] = None
     occ_classes: Optional[int] = None
     occ_format: Optional[str] = None
     prefix_max_len: Optional[int] = None
@@ -91,6 +92,14 @@ class Profile:
     enable_knowledge_insulation: bool = False  # optional main branch; B2D includes its prompt-token CE
     ar_loss_weight: float = 0.1  # main defaults: nuScenes 0.1, Bench2Drive native 1.0
     lr_microstep: bool = False  # main's native schedules update the LR every data micro-batch
+    warmup_in_microsteps: bool = False  # some released configs specify a fixed number of data iterations
+    # LEAD route head mode: "regression" keeps exact PR #10 (5fce121) compatibility for old checkpoints;
+    # config/profile/lead.yaml enables "flow_matching" (Cascaded Route Flow Matching) by default.
+    lead_route_mode: str = "regression"
+    lead_route_delta_mean: Optional[List] = None
+    lead_route_delta_std: Optional[List] = None
+    lead_route_cond_noise_std: float = 0.05
+    lead_route_consistency_weight: float = 0.1
 
     @classmethod
     def from_config(cls, cfg) -> "Profile":
@@ -103,6 +112,8 @@ class Profile:
             raise ValueError("profile.inference_attn_impl must be 'eager' or 'sdpa'")
         if type(profile.compile_feature_fusion) is not bool:
             raise ValueError("profile.compile_feature_fusion must be a boolean")
+        if type(profile.warmup_in_microsteps) is not bool or (profile.warmup_in_microsteps and not profile.lr_microstep):
+            raise ValueError("warmup_in_microsteps requires a micro-step LR schedule")
         if not isinstance(profile.train_precision, str) or profile.train_precision not in ("native", "bf16", "fp32"):
             raise ValueError("profile.train_precision must be one of 'native', 'bf16', or 'fp32'")
         if type(profile.ddp_cast_frozen_parameters) is not bool:
@@ -118,6 +129,12 @@ class Profile:
         if profile.motion_anchor_encoder not in (None, "SparseBox3DEncoder", "MotionAnchorSineEncoder"):
             raise ValueError("profile.motion_anchor_encoder must be null, SparseBox3DEncoder, or "
                              "MotionAnchorSineEncoder")
+        if profile.lead_route_mode not in ("regression", "flow_matching"):
+            raise ValueError(f"profile.lead_route_mode must be 'regression' or 'flow_matching', got {profile.lead_route_mode!r}")
+        if not math.isfinite(float(profile.lead_route_cond_noise_std)) or float(profile.lead_route_cond_noise_std) < 0.0:
+            raise ValueError("profile.lead_route_cond_noise_std must be finite and non-negative")
+        if not math.isfinite(float(profile.lead_route_consistency_weight)) or float(profile.lead_route_consistency_weight) < 0.0:
+            raise ValueError("profile.lead_route_consistency_weight must be finite and non-negative")
         return profile
 
     def command_id(self, name: str) -> int:
@@ -309,16 +326,19 @@ def box_targets(targets: Dict, profile: Profile):
     keep = (labels >= 0) & (boxes[:, 0] >= x_min) & (boxes[:, 0] <= x_max) & (boxes[:, 1] >= y_min) & (boxes[:, 1] <= y_max)
     if profile.box_radius is not None:
         keep &= np.hypot(boxes[:, 0], boxes[:, 1]) <= profile.box_radius
+    if profile.prompt_style == "lead_pr10":
+        keep &= (boxes[:, 2] > -4.0) & (boxes[:, 2] < 4.0)
     # motion: per-step displacements, each from the box's last observed position
     steps = profile.motion_steps
-    future = np.asarray(targets.get("agent_future", np.zeros((len(boxes), 0, 2))), dtype=np.float32)
+    future = np.asarray(targets.get("agent_future", np.zeros((len(boxes), 0, 2))),
+                        dtype=np.float64 if profile.prompt_style == "lead_pr10" else np.float32)
     future_mask = np.asarray(targets.get("agent_future_mask", np.zeros((len(boxes), 0))), dtype=np.float32)
     if len(boxes) == 0 or future.ndim != 3:
         future, future_mask = np.zeros((len(boxes), 0, 2), np.float32), np.zeros((len(boxes), 0), np.float32)
     future, future_mask = future[:, :steps], future_mask[:, :steps]
     deltas = np.zeros((len(boxes), steps, 2), np.float32)
     masks = np.zeros((len(boxes), steps), np.float32)
-    last = boxes[:, :2].copy()
+    last = boxes[:, :2].astype(np.result_type(future.dtype, np.float32))
     for k in range(min(steps, future.shape[1])):
         seen = future_mask[:, k] > 0
         deltas[seen, k] = future[seen, k] - last[seen]
@@ -348,7 +368,18 @@ def prepare_sample(features: Dict, targets: Dict, profile: Profile, image_augmen
     if "coordinate_frame" in features:
         out["coordinate_frame"] = str(features["coordinate_frame"])
         out["native_to_ego"] = torch.from_numpy(native_to_ego.copy())
-    status = np.nan_to_num(np.array([status_value(features, n) for n in profile.status_layout], np.float32))
+    lead_pr10 = profile.prompt_style == "lead_pr10"
+    if lead_pr10:
+        status = np.asarray(features.get("ego_status"), dtype=np.float32)
+        if status.shape != (6,) or not np.isfinite(status).all():
+            raise ValueError("PR10 LEAD requires finite measured ego_status [speed, ax, ay, wx, wy, steer]")
+        for key in ("target_point_previous", "target_point", "target_point_next"):
+            point = np.asarray(features.get(key), dtype=np.float32)
+            if point.shape != (2,) or not np.isfinite(point).all():
+                raise ValueError(f"PR10 LEAD requires a finite {key} in native forward/right coordinates")
+            out[key] = torch.from_numpy(point.copy())
+    else:
+        status = np.nan_to_num(np.array([status_value(features, n) for n in profile.status_layout], np.float32))
     pose = features.get("ego2global")
     if pose is not None or "stream_id" in features:
         pose = np.eye(4) if pose is None else np.asarray(pose, np.float64)
@@ -360,8 +391,11 @@ def prepare_sample(features: Dict, targets: Dict, profile: Profile, image_augmen
         timestamp=torch.tensor(float(features.get("timestamp", 0.0)), dtype=torch.float64),
         ego_status=torch.from_numpy(status),
         gt_ego_fut_cmd=torch.tensor(profile.command_id(features["command"]), dtype=torch.long),
-        hist_traj=torch.from_numpy(np.asarray(features["history_trajectory"], np.float32)[:, :2].copy()),
     )
+    if lead_pr10:
+        out["gt_ego_fut_cmd"] = torch.nn.functional.one_hot(out["gt_ego_fut_cmd"], num_classes=6).float()
+    else:
+        out["hist_traj"] = torch.from_numpy(np.asarray(features["history_trajectory"], np.float32)[:, :2].copy())
     if not targets:
         return out, {}
     task_valid = targets.get("task_valid")
@@ -402,6 +436,22 @@ def prepare_sample(features: Dict, targets: Dict, profile: Profile, image_augmen
         "gt_task_valid": task_valid,
         **box_targets(box_source, profile),
     }
+    if lead_pr10:
+        route = np.asarray(targets.get("gt_route"), np.float32)
+        if route.shape != (10, 2) or not np.isfinite(route).all():
+            raise ValueError("PR10 LEAD requires a finite 10x2 gt_route")
+        labels["gt_route"] = torch.from_numpy(route.copy())
+        for key in ("gt_target_speed", "gt_brake"):
+            val = np.asarray(targets.get(key), np.float32)
+            if val.size != 1 or not np.isfinite(val).all():
+                raise ValueError(f"PR10 LEAD requires a finite scalar {key}")
+            labels[key] = torch.from_numpy(val.reshape(1).copy())
+        if "gt_ego_fut_trajs_4hz" not in targets:
+            raise ValueError("PR10 LEAD requires the stored native 4 Hz deltas")
+        native = np.asarray(targets["gt_ego_fut_trajs_4hz"], np.float32)
+        if native.shape != (8, 2) or not np.isfinite(native).all():
+            raise ValueError("PR10 LEAD future deltas must be finite [8, 2]")
+        labels["gt_ego_fut_trajs"] = torch.from_numpy(native.copy())
     (map_pts, map_mask), map_labels = map_targets(targets.get("map", []), profile)
     labels.update(gt_map_pts=torch.from_numpy(map_pts), gt_map_labels=torch.from_numpy(map_labels),
                   map_mask=torch.from_numpy(map_mask))
@@ -462,6 +512,8 @@ def head_kwargs(profile: Profile, vlm_path: str, vae_path: Optional[str], train_
     single = ["concat", "gnn", "inter_gnn", "norm", "split", "deformable", "concat", "ffn", "norm", "split", "refine"]
     temporal = ["concat", "temp_gnn", "gnn", "inter_gnn", "norm", "split", "deformable", "concat", "ffn", "norm", "split", "refine"]
     anchors = profile.anchors_dir
+    lead_pr10 = profile.prompt_style == "lead_pr10"
+    anchor_prefix = "lead_" if lead_pr10 else ""
     num_cls, num_map = len(profile.det_classes), len(profile.map_classes)
     reverse = [profile.det_classes.index(c) for c in profile.reverse_classes if c in profile.det_classes]
     yawless = [profile.det_classes.index(c) for c in profile.yawless_classes if c in profile.det_classes]
@@ -481,11 +533,11 @@ def head_kwargs(profile: Profile, vlm_path: str, vae_path: Optional[str], train_
         num_single_frame_decoder=num_single, cls_threshold_to_reg=0.05, decouple_attn=True, use_vlm_in_stage2=True,
         operation_order=single * num_single + temporal * (num_decoder - num_single),
         det_instance_bank=dict(type="InstanceBank", num_anchor=900, embed_dims=embed_dims,
-                               anchor=os.path.join(anchors, "det_900.npy"),
+                               anchor=os.path.join(anchors, anchor_prefix + "det_900.npy"),
                                anchor_handler=dict(type="SparseBox3DKeyPointsGenerator"), num_temp_instances=600,
                                confidence_decay=0.6, feat_grad=False, **zero_velocity),
         map_instance_bank=dict(type="InstanceBank", num_anchor=100, embed_dims=embed_dims,
-                               anchor=os.path.join(anchors, "map_100.npy"),
+                               anchor=os.path.join(anchors, anchor_prefix + "map_100.npy"),
                                anchor_handler=dict(type="SparsePoint3DKeyPointsGenerator"), num_temp_instances=0,
                                confidence_decay=0.6, feat_grad=True),
         ego_instance_bank=dict(type="EgoInstanceBank", embed_dims=embed_dims, ego_box=list(profile.ego_box),
@@ -544,9 +596,16 @@ def head_kwargs(profile: Profile, vlm_path: str, vae_path: Optional[str], train_
         loss_motion_reg=dict(type="L1Loss", loss_weight=0.2 if with_motion else 0.0),
         det_reg_weights=[2.0] * 3 + [1.0] * 7,
         map_reg_weights=[1.0] * (2 * profile.map_points),
-        motion_anchor=os.path.join(anchors, "motion_6.npy"),
+        motion_anchor=profile.motion_anchor_path or os.path.join(anchors, "motion_6.npy"),
     )
     if with_motion:
+        if lead_pr10:
+            from unidrivevla.lead_pr10 import motion_anchor_path
+            if profile.motion_steps != 8 or motion_anchor_encoder != "MotionAnchorSineEncoder":
+                raise ValueError("PR10 LEAD motion requires 8 steps at 4 Hz and MotionAnchorSineEncoder")
+            decoder["query_select"] = ["det", "map", "ego"]  # object-motion modes are derived from detections
+            decoder["motion_anchor"] = motion_anchor_path(
+                profile.motion_anchor_path or os.path.join(anchors, "lead_motion_6_4hz8step.npy"))
         if motion_anchor_encoder == "MotionAnchorSineEncoder":
             decoder["motion_anchor_encoder"] = dict(type=motion_anchor_encoder, embed_dims=embed_dims)
         else:
@@ -557,6 +616,8 @@ def head_kwargs(profile: Profile, vlm_path: str, vae_path: Optional[str], train_
             # Main's nuScenes stage-2 inference adds per-detection agent motion. This has no learned state; the
             # dataset/frame gate keeps B2D and legacy ego-frame checkpoints on their existing output contract.
             decoder["motion_decoder"] = dict(type="SparseMotionDecoder")
+    if lead_pr10:
+        decoder["ego_instance_bank"].update(ego_anchor=os.path.join(anchors, "lead_ego_anchor.npy"))
     vae = dict(
         type="VAERes3D",
         encoder_cfg=dict(type="Encoder2D", ch=64, out_ch=64, ch_mult=(1, 2, 4, 8), num_res_blocks=2,
@@ -599,6 +660,11 @@ def head_kwargs(profile: Profile, vlm_path: str, vae_path: Optional[str], train_
         perception_first_token_boundary=getattr(profile, "perception_first_token_boundary", True),
         cast_inference_mask=profile.cast_inference_mask, processor_use_fast=profile.processor_use_fast,
         cast_stream_dtype=profile.cast_stream_dtype,
+        lead_route_mode=profile.lead_route_mode,
+        lead_route_delta_mean=profile.lead_route_delta_mean,
+        lead_route_delta_std=profile.lead_route_delta_std,
+        lead_route_cond_noise_std=profile.lead_route_cond_noise_std,
+        lead_route_consistency_weight=profile.lead_route_consistency_weight,
     )
 
 
@@ -1119,6 +1185,9 @@ class UniDriveVLAPolicy(nn.Module):
                 raise ValueError(f"policy task {task!r} is only supported during training")
             return_nuscenes_pr10 = features.get("return_nuscenes_pr10", False)
             return_nuscenes_pr10_motion = features.get("return_nuscenes_pr10_motion", False)
+            return_detections = features.get("return_detections", False)
+            if not isinstance(return_detections, bool):
+                raise ValueError("return_detections must be a boolean")
             if type(return_nuscenes_pr10) is not bool or type(return_nuscenes_pr10_motion) is not bool:
                 raise TypeError("PR10 export flags must be booleans")
             if return_nuscenes_pr10 and return_nuscenes_pr10_motion:
@@ -1139,7 +1208,7 @@ class UniDriveVLAPolicy(nn.Module):
                     raise ValueError("PR10 nuScenes export currently requires the 2B Qwen3-VL backbone")
             head_inputs = {k: v for k, v in features.items()
                            if k not in ("task", "coordinate_frame", "native_to_ego", "return_nuscenes_pr10",
-                                        "return_nuscenes_pr10_motion")}
+                                        "return_nuscenes_pr10_motion", "return_detections")}
             if pr10_export:
                 # The official 10D status score is the denoiser's prediction, never dataset GT.
                 head_inputs["use_gt_ego_status"] = False
@@ -1148,8 +1217,16 @@ class UniDriveVLAPolicy(nn.Module):
             xy_head = pred["traj"].float()
             matrix = _batch_frame_rotation(features, self.profile, xy_head.shape[0], xy_head.device, xy_head.dtype)
             xyz_head = torch.cat((xy_head, torch.zeros_like(xy_head[..., :1])), dim=-1)
-            xy_ego = torch.einsum("bij,btj->bti", matrix[:, :3, :3], xyz_head)[..., :2]
+            if self.profile.prompt_style == "lead_pr10":
+                # LEAD's action coordinates are forward/right, independent of Sparse4D's right/forward axes.
+                xy_ego = xy_head * xy_head.new_tensor([1, -1])
+            else:
+                xy_ego = torch.einsum("bij,btj->bti", matrix[:, :3, :3], xyz_head)[..., :2]
             result = {"pred_traj": poses_from_xy(xy_ego)}
+            if self.profile.prompt_style == "lead_pr10":
+                result.update({key: pred[key] for key in (
+                    "traj", "det", "map", "pred_route", "pred_waypoints", "pred_target_speed_logits",
+                    "pred_target_speed_distribution", "pred_target_speed_scalar", "plan_speed_5hz", "plan_spat_2m")})
             if self.profile.frame == "lidar":
                 result["pred_traj_head"] = poses_from_xy(xy_head)
             if return_nuscenes_pr10:
@@ -1219,7 +1296,7 @@ class UniDriveVLAPolicy(nn.Module):
                     exported.append(item)
                 result["nuscenes_pr10_motion"] = exported
             det = pred.get("det")
-            if det is not None and any("trajs_3d" in sample and "trajs_score" in sample for sample in det):
+            if det is not None and (return_detections or any("trajs_3d" in sample and "trajs_score" in sample for sample in det)):
                 result["det"] = det
                 result["det_coordinate_frame"] = self.profile.frame
             return result
@@ -1284,7 +1361,8 @@ class UniDriveVLAPolicy(nn.Module):
         schedule_steps = micro_steps if micro_schedule else total_steps
         if schedule_steps <= 0:
             return optimizer
-        warmup_steps = self.warmup_steps * grad_accum if micro_schedule else self.warmup_steps
+        warmup_steps = (self.warmup_steps * grad_accum if micro_schedule and not getattr(self.profile, "warmup_in_microsteps", False)
+                        else self.warmup_steps)
 
         def factor(step: int) -> float:
             """mmcv's CosineAnnealing with linear warmup, as the official configs: the cosine runs over every step,

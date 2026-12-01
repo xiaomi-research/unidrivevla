@@ -1,20 +1,21 @@
 # UniDriveVLA 改造与验收
 
-工作根目录是 `Code/`，新训练包是 `Code/unidrivevla/`。官方对照固定为本仓 `main` 的 `a93c175`。外部仓库的能力只作参考，只有接入本包并通过相应检查才计入支持范围。
+工作根目录是 `Code/`，训练包是 `Code/unidrivevla/`。早期验收固定在 `a93c175`。本轮公开训练配方对照 `main@9ab5308`，专用 nuScenes 和 LEAD 配方对照 `PR10@5fce121`。各版本的测试覆盖分别记录。
 
-逐需求验收、版本/证据清单及完整限制见 [ACCEPTANCE.md](ACCEPTANCE.md)；机器记录保留每项真实退出码。
+早期逐项验收见 [ACCEPTANCE.md](ACCEPTANCE.md)。当前运行命令、必需资产和各阶段输入输出见 [运行手册](../README.md)。
 
 ## 当前支持与下一步
 
 | 项目 | Code 中的实现 | 尚需验收 |
 |---|---|---|
-| nuScenes | main native LiDAR 坐标/原点、fixed prefix PAD 语义、训练 profile、strict/loose 开环 metric helper；真实 mini train/val 样本对照 | 完整 trainval 的真实 loss/梯度/预测和 GPU 对照；loose 依赖官方 planning segmentation PKL |
-| Bench2Drive | main native LiDAR 坐标/原点、fixed prefix PAD 语义、数据与 ST-P3 开环 metric helper；真实 info 样本对照；CARLA Leaderboard agent 和十槽历史缓存 | 全量数据和真实 GPU 对照；CARLA rollout 与官方分数 |
-| NAVSIM 1.1 / 2.0 | sample cache、profile、agent、官方 PDMS / EPDMS 子进程入口 | 分版本运行真实缓存和正式评分；不能把 1.1、2.0 或不同 split 的分数混报 |
-| MultiProfilePolicy | 一个共享 Qwen/VLM 与 perception/action experts；每个 profile 私有 processor 与 planning head；每个 global batch 采一个 profile | 真实多来源 GPU 混训及最终分数；不能用单 profile 的 CPU fixture 代替收敛验证 |
+| nuScenes | main 原生 LiDAR、PR10 2B 双阶段短训、同权重逐帧对照和 Stage 3 的 81 帧 mini 验证 | 完整 trainval 五项分数与长训收敛。默认 CUDA 归约有复跑波动 |
+| Bench2Drive | main 原生 LiDAR、同种子六相机增强与投影、ST-P3 开环评分、CARLA Leaderboard 客户端和十槽历史缓存 | 全量训练、官方 CARLA 路线完成率与驾驶分数 |
+| NAVSIM 1.1 / 2.0 / NavHard | 分版本的真实 sample cache 和官方评分入口。NavHard 按原始与合成场景分别核对请求、缓存与有效 CSV 行；显式子集可独立评分 | 原生 NAVSIM 训练权重的全 split PDMS / EPDMS。nuScenes 权重的跨数据集抽样分数仅适用于所选场景 |
+| MultiProfilePolicy | 共享 Qwen/VLM、感知与动作专家。每个 profile 有独立的 processor、任务头和占据标签设置，每个 global batch 采一个 profile | 多卡长训收敛与各数据集的完整评分 |
 | VQA + planning | main JSONL/collator、combined / alternate 调度、VQA-only forward；MultiProfile 共用语言骨干 | 真实 VQA 语料、多卡训练和生成质量；alternate 改变训练配方 |
-| PhysicalAI-AV / LEAD | PhysicalAI profile 覆盖官方七相机；SDK 专用环境转换成 canonical cache；LEAD 标签使用当前精确 IMU pose；训练环境只读 cache；提供 masked waypoint ADE/FDE/L2 | 使用许可的真实数据完成全量转换、训练和官方评估；通用开环误差不是官方分数 |
-| NeuroNCAP / HUGSIM | NeuroNCAP HTTP Model Node、HUGSIM local FIFO client；提供 nuScenes 六相机标定和坐标转换 | 真实 simulator rollout 与官方评分；目前只有合成请求/坐标/协议 CPU 回归 |
+| LEAD | PR10 三相机、命令和三个目标点。Stage 1 训练路线、定时轨迹与速度，Stage 2/3 读取 v15 的 4 Hz、8 步物体运动监督。原始框与运动目标使用同一个类别、半径和高度过滤条件 | 真实 v15 数据/标定锚点、长训和正式 CARLA 路线分数 |
+| PhysicalAI-AV | 七相机 profile 和带监督掩码的离线缓存 | 此项暂缓，尚需许可数据和正式评分 |
+| NeuroNCAP / HUGSIM | NeuroNCAP 真实帧经 HTTP 返回轨迹、车体坐标目标框和可用运动预测。HUGSIM 的 FIFO 支持分段大帧，已在真实高斯场景运行短闭环 | 当前工作树的完整场景集、碰撞率与官方汇总分 |
 | checkpoint / exact resume | 新模型导出包含冻结权重、resolved profile/frame 和架构；单与多 profile 的 `train.exact_resume` 保存每 rank RNG、采样/task、temporal 和 partial-gradient 状态；CPU 双 rank中断恢复对照通过 | GPU 长训/硬件故障恢复仍需验证；旧 checkpoint 要显式指定缺失的架构/frame 元数据 |
 | main parity / 性能 | nuScenes/B2D 输入、head prompt、main fixed prefix caps/PAD attention、loss 与指标有逐字段或合成数值 oracle | 完整训练/预测 parity、收敛、吞吐、峰值显存未与 main 同预算对照；没有“全局最优”的证据 |
 

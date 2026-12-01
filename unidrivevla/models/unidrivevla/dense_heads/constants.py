@@ -79,6 +79,10 @@ Output requirements:
 """.strip()
 
 
+LEAD_PR10_SYSTEM_PROMPT = 'Generalist Autonomous Driving Agent. Role: You are an advanced multimodal driving model for CARLA Leaderboard 2.0. Context and coordinate system: the ego vehicle is at the origin. Trajectory coordinates use (forward, lateral): the first value is forward distance in meters, and the second value is lateral distance in meters. Inputs include three synchronized camera views, ego state, and a navigation command. Planning task: generate a safe, comfortable 2-second trajectory with 8 waypoints at 0.25-second intervals. Output shape is [8, 2], and each waypoint is (forward, lateral).'
+LEAD_PR10_USER_PROMPT = 'You are given 3 synchronized camera views from the ego vehicle. Predict the future ego trajectory based on visual perception from the 3 camera views, and the active navigation command [{nav_cmd}]. Output requirements: predict 8 future trajectory points as (forward, lateral), use output shape [8,2], and keep 2 decimal places.'
+
+
 def select_prompts(style: str, waypoints: int):
     """System prompt and user template for a profile. nuscenes / b2d are the official strings (LiDAR axes);
     ego keeps the canonical-frame wording for sources that are not a rotated LiDAR frame."""
@@ -86,6 +90,8 @@ def select_prompts(style: str, waypoints: int):
         return NUSCENES_SYSTEM_PROMPT, NUSCENES_USER_PROMPT_TEMPLATE
     if style == "b2d":
         return NUSCENES_SYSTEM_PROMPT, B2D_USER_PROMPT_TEMPLATE
+    if style == "lead_pr10":
+        return LEAD_PR10_SYSTEM_PROMPT, LEAD_PR10_USER_PROMPT
     if style == "ego":
         return driving_prompts("ego", waypoints)
     raise ValueError(f"unknown prompt style {style!r}")

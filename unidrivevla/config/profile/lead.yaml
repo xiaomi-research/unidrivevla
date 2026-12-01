@@ -1,27 +1,48 @@
-# LEAD-main CARLA logs, converted through the official 123D-backed SceneLoader.
+# LEAD planning and perception inputs (PR #10 5fce121 data contract + Cascaded Route Flow Matching).
+# Set profile.lead_route_mode=regression to reproduce PR #10's deterministic route regression head.
 name: lead
-frame: ego
-prompt_style: ego
-cameras: [front, front_left, front_right, back_right, back, back_left]
-view_tokens: ["<FRONT_VIEW>", "<FRONT_LEFT_VIEW>", "<FRONT_RIGHT_VIEW>", "<BACK_RIGHT_VIEW>", "<BACK_VIEW>", "<BACK_LEFT_VIEW>"]
-image_hw: [544, 544]
+frame: lidar    # Sparse4D: x right, y forward. Planning uses native LEAD (forward, right).
+prompt_style: lead_pr10
+lead_route_mode: flow_matching
+lead_route_cond_noise_std: 0.05
+lead_route_consistency_weight: 0.1
+cameras: [front_left, front, front_right]
+view_tokens: ["<FRONT_LEFT_VIEW>", "<FRONT_VIEW>", "<FRONT_RIGHT_VIEW>"]
+image_hw: [384, 384]
 horizon: 8                 # PR 10 lead_plan_horizon, 4 Hz over 2.0 s
 pose_interval: 0.25
-motion_steps: 8
-commands: [unknown]
-command_prompts: ["UNKNOWN"]
-status_layout: [vel_x, vel_y, acc_x, acc_y]
-# Non-planning label tasks are masked off; vocabularies only size inactive heads.
-det_classes: [car, pedestrian, bicycle, traffic_light, traffic_sign, generic_object]
-map_classes: [ped_crossing, divider, boundary]
-box_range: [-60.0, -60.0, 60.0, 60.0]
-map_roi: [60.0, 30.0]
+motion_steps: 6
+commands: [left, right, straight, lane_follow, change_lane_left, change_lane_right]
+command_prompts: ["TURN LEFT", "TURN RIGHT", "GO STRAIGHT", "LANE FOLLOW", "CHANGE LANE LEFT", "CHANGE LANE RIGHT"]
+status_layout: [speed, acc_x, acc_y, rot_x, rot_y, steer]
+det_classes: [car, van, truck, bicycle, traffic_sign, traffic_cone, traffic_light, pedestrian, others]
+map_classes: [Broken, Solid, SolidSolid, Center]
+box_range: [-55.0, -55.0, 55.0, 55.0]
+box_radius: 55.0
+yawless_classes: [traffic_cone]
+zero_velocity_classes: [traffic_sign, traffic_cone, traffic_light]
+map_roi: [30.0, 60.0]
 ego_box: [1.64855, 0.0, 0.74514, 4.89238, 1.83671, 1.49028, 0.0]  # LEAD's Lincoln MKZ dimensions
-anchors_dir: ${oc.env:UNIDRIVE_EXTERNAL_ANCHORS_ROOT,/data/yongkangli/UniDriveVLA/anchors/nuscenes}  # transfer structural anchors; override for a calibrated source-specific set
-delta_mean: [0.0, 0.0]    # fit tools/data_stats.py on the actual cache before production training
-delta_std: [1.0, 1.0]
-ground_height: 0.0
+anchors_dir: ${oc.env:UNIDRIVE_LEAD_ANCHORS_ROOT,/data/yongkangli/UniDriveVLA/anchors/lead}
+delta_mean: ${oc.create:${oc.env:LEAD_DELTA_MEAN}}
+delta_std: ${oc.create:${oc.env:LEAD_DELTA_STD}}
+ground_height: -1.84023
 train_resize: null
 use_occ_tokens: false
+use_hist_traj: false
 prefix_max_len: 0
-hf_attn_impl: sdpa             # generic CARLA/LEAD inference must not require optional flash-attn
+train_precision: bf16
+lr_microstep: true
+warmup_in_microsteps: true
+ddp_reduce_dtype: bf16
+ddp_cast_frozen_parameters: true
+cast_inference_mask: false
+inference_attn_impl: eager
+processor_use_fast: false
+keypoint_from_anchor: true
+box_size_clamp: [-5.0, 5.0]
+ego_keypoints:
+  num_learnable_pts: 12
+  fix_scale: [[0.45, 0, 0]]
+decoder_norm: false
+hf_attn_impl: flash_attention_2

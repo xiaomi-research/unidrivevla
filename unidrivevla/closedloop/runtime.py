@@ -1,6 +1,7 @@
 """Load a policy without the training loop and run one calibrated simulator frame."""
 
 import math
+import os
 import threading
 import uuid
 
@@ -62,11 +63,16 @@ def _rigid(value, name):
 
 
 class PolicyRuntime:
-    def __init__(self, policy, device="cuda", temporal_ring_size=1):
+    def __init__(self, policy, device="cuda", temporal_ring_size=1, eval_seed=None):
         self.policy = policy.to(torch.device(device)).eval()
         self.device = torch.device(device)
         self.profile = policy.profile
         self._lock = threading.RLock()
+        env_seed = os.environ.get("UNIDRIVE_EVAL_SEED")
+        self.eval_seed = (
+            int(eval_seed) if eval_seed is not None
+            else (int(env_seed) if env_seed not in (None, "") else None)
+        )
         self.temporal_ring_size = int(temporal_ring_size)
         if self.temporal_ring_size < 1:
             raise ValueError("temporal_ring_size must be positive")
@@ -102,19 +108,33 @@ class PolicyRuntime:
         with self._lock:
             self.history = PoseHistory()
             self.stream_id = f"closedloop-{uuid.uuid4()}"
+            if self.eval_seed is not None:
+                torch.manual_seed(self.eval_seed)
+                if torch.cuda.is_available() and torch.cuda.is_initialized():
+                    torch.cuda.manual_seed_all(self.eval_seed)
             if self._ring is None:
                 self._reset_policy_temporal()
             else:
                 self._ring.reset()
 
-    def predict(self, cameras, ego2global, timestamp, command, ego_velocity, ego_acceleration,
-                ego_angular_velocity, ego_steer=float("nan"), native_to_ego=None, history_trajectory=None):
+    def predict(self, cameras, ego2global, timestamp, command, ego_velocity=None, ego_acceleration=None,
+                ego_angular_velocity=None, ego_steer=float("nan"), native_to_ego=None, history_trajectory=None,
+                return_detections=False, **lead_inputs):
         """Camera transforms and pose use canonical EGO axes; native profiles require their actual LiDAR axes."""
         with self._lock:
             try:
                 slot = self._ring.begin() if self._ring is not None else None
                 pose = _rigid(ego2global, "ego2global")
                 frame = getattr(self.profile, "frame", "ego")
+                lead_pr10 = getattr(self.profile, "prompt_style", None) == "lead_pr10"
+                if lead_pr10:
+                    from unidrivevla.lead_pr10 import LIDAR_TO_EGO, NAV_FIELDS
+
+                    if set(lead_inputs) != {"ego_status", *NAV_FIELDS}:
+                        raise ValueError("PR10 LEAD inference requires measured ego_status and three target points")
+                    native_to_ego = LIDAR_TO_EGO
+                elif lead_inputs:
+                    raise ValueError("LEAD navigation inputs require the PR10 LEAD model")
                 if frame == "lidar":
                     if native_to_ego is None:
                         raise ValueError("LiDAR-frame inference requires the source's actual native_to_ego rotation")
@@ -126,32 +146,49 @@ class PolicyRuntime:
                 required = set(self.profile.cameras)
                 if not isinstance(cameras, dict) or set(cameras) != required:
                     raise ValueError(f"profile {self.profile.name} requires cameras {sorted(required)}")
-                history = self.history.history(timestamp, pose)
-                if history_trajectory is not None:
+                history = None if lead_pr10 else self.history.history(timestamp, pose)
+                if history_trajectory is not None and not lead_pr10:
                     # A source can supply its measured canonical history, including observations before RPC startup.
                     history = np.asarray(history_trajectory, dtype=np.float64)
                     if (history.shape != (4, 3) or not np.isfinite(history).all()
                             or np.any(np.abs(history) > np.finfo(np.float32).max)):
                         raise ValueError("history_trajectory must contain finite float32-compatible 4x3 canonical poses")
                     history = history.astype(np.float32)
-                if frame == "lidar":
+                if frame == "lidar" and history is not None:
                     history = _poses_to_native(history, axes)
                 prepared = self._prepare(cameras, pose, timestamp, command, ego_velocity, ego_acceleration,
-                                         ego_angular_velocity, ego_steer, history, axes)
+                                         ego_angular_velocity, ego_steer, history, axes, lead_inputs)
                 with torch.inference_mode():
-                    output = self.policy(prepared)["pred_traj"][0, :, :2].float().cpu().numpy()
+                    if return_detections:
+                        prepared["return_detections"] = True
+                    predictions = self.policy(prepared)
+                    if lead_pr10:
+                        from unidrivevla.closedloop.lead_protocol import PLAN_SHAPES
+
+                        output = {key: predictions[key][0].float().cpu().numpy() for key in PLAN_SHAPES}
+                    else:
+                        output = predictions["pred_traj"][0, :, :2].float().cpu().numpy()
                 if self._ring is not None:
                     self._ring.finish(slot)
             except Exception:
                 self.reset()
                 raise
+            if lead_pr10:
+                return output
             if output.ndim != 2 or output.shape[1] != 2 or not np.isfinite(output).all():
                 self.reset()
                 raise RuntimeError(f"policy returned invalid trajectory shape/values: {output.shape}")
-            return output.astype(np.float64, copy=False)
+            output = output.astype(np.float64, copy=False)
+            if return_detections:
+                detections = predictions.get("det")
+                if detections is not None and (not isinstance(detections, list) or len(detections) != 1):
+                    self.reset()
+                    raise RuntimeError("expected a single decoded detection frame")
+                return output, detections[0] if detections is not None else None
+            return output
 
     def _prepare(self, cameras, pose, timestamp, command, velocity, acceleration, angular_velocity, steer, history,
-                 native_to_ego=None):
+                 native_to_ego=None, lead_inputs=None):
         axes = np.eye(4, dtype=np.float64) if native_to_ego is None else _rotation_only(native_to_ego)
         frame = getattr(self.profile, "frame", "ego")
         if frame == "lidar" and native_to_ego is None:
@@ -160,11 +197,6 @@ class PolicyRuntime:
             raise ValueError("ego-frame inference must use identity native_to_ego")
         features = {
             "cameras": [],
-            "history_trajectory": history,
-            "ego_velocity": np.asarray(velocity, dtype=np.float32).reshape(3),
-            "ego_acceleration": np.asarray(acceleration, dtype=np.float32).reshape(3),
-            "ego_angular_velocity": np.asarray(angular_velocity, dtype=np.float32).reshape(3),
-            "ego_steer": float(steer),
             "command": command,
             "timestamp": float(timestamp),
             "ego2global": pose @ axes,
@@ -172,6 +204,14 @@ class PolicyRuntime:
             "coordinate_frame": frame,
             "native_to_ego": axes,
         }
+        if lead_inputs:
+            features.update(lead_inputs)
+        else:
+            features.update(history_trajectory=history,
+                            ego_velocity=np.asarray(velocity, dtype=np.float32).reshape(3),
+                            ego_acceleration=np.asarray(acceleration, dtype=np.float32).reshape(3),
+                            ego_angular_velocity=np.asarray(angular_velocity, dtype=np.float32).reshape(3),
+                            ego_steer=float(steer))
         for view in self.profile.cameras:
             item = cameras[view]
             image = np.asarray(item["image"])

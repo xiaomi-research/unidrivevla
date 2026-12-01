@@ -11,7 +11,7 @@ from pathlib import Path
 import cv2
 import numpy as np
 
-from unidrivevla.data.external import ExternalCacheDataset, write_jpeg, write_png
+from unidrivevla.data.external import ExternalCacheDataset, ExternalCacheWriter, write_jpeg, write_png
 from unidrivevla.data.sample import NAN3, camera
 
 # Verified PhysicalAI-AV SDK feature identifiers and camera-to-profile mapping.

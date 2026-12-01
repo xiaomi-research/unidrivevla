@@ -1,0 +1,18 @@
+# @package _global_
+# PR10's 16-GPU 4 Hz object-motion experiment continues the Stage 1 model, including trainable VLM adapters.
+defaults:
+  - lead_stage1
+  - _self_
+
+profile:
+  motion_steps: 8
+  motion_anchor_encoder: MotionAnchorSineEncoder
+  motion_anchor_path: ${oc.env:LEAD_MOTION_ANCHOR,${profile.anchors_dir}/lead_motion_6_4hz8step.npy}
+agent:
+  with_motion: true
+  checkpoint_path: ${oc.env:STAGE1_CHECKPOINT}
+  checkpoint_frame: lidar
+  lr: 1.0e-4
+lead:
+  infos_version: 15
+  trajectory_stats_path: ${oc.env:LEAD_TRAJECTORY_STATS_PATH}

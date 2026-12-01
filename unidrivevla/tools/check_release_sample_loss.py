@@ -12,13 +12,20 @@ import torch
 
 ROOT = Path(__file__).resolve().parents[1]
 REPO = ROOT.parent
+PR10_SHA = "5fce121f4bf04eaf7e109880d4f26eed62c0eed0"
 
 
 def reference_source(relative):
     root = os.environ.get("UNI_RELEASE_PR10_ROOT")
     if root:
         return (Path(root) / relative).read_text(encoding="utf-8")
-    return subprocess.check_output(["git", "show", "pr-10:" + relative], cwd=REPO, encoding="utf-8")
+    for ref in (PR10_SHA, "pr-10"):
+        try:
+            return subprocess.check_output(["git", "show", f"{ref}:{relative}"], cwd=REPO, encoding="utf-8",
+                                           stderr=subprocess.DEVNULL)
+        except subprocess.CalledProcessError:
+            continue
+    return subprocess.check_output(["git", "show", f"{PR10_SHA}:{relative}"], cwd=REPO, encoding="utf-8")
 
 
 def load_source(text, filename):

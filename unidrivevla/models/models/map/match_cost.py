@@ -26,6 +26,8 @@ class LinesL1Cost(object):
             torch.Tensor: reg_cost value with weight
                 shape [num_pred, num_gt]
         """        
+        if "masks_pred" in kwargs or "masks_gt" in kwargs:
+            raise ValueError("LinesL1Cost requires fixed-length polylines; point masks need a mask-aware cost")
         if self.permute:
             assert len(gt_lines.shape) == 3
         else:
@@ -77,8 +79,9 @@ class MapQueriesCost(object):
 
         # regression cost
         regkwargs = {}
-        if 'masks' in preds and 'masks' in gts:
-            assert isinstance(self.reg_cost, DynamicLinesCost), ' Issues!!'
+        if 'masks' in preds or 'masks' in gts:
+            if 'masks' not in preds or 'masks' not in gts:
+                raise ValueError("map matching requires both prediction and ground-truth point masks")
             regkwargs = {
                 'masks_pred': preds['masks'],
                 'masks_gt': gts['masks'],

@@ -305,7 +305,7 @@ def nuscenes_loader(cfg, agent, split: str):
     name = {"train": "train", "val": "val", "test": "val"}[split]
     profile = getattr(agent, "profile", None)
     frame = getattr(profile, "frame", None) or OmegaConf.select(cfg, "profile.frame") or "ego"
-    pr10_train = split == "train" and OmegaConf.select(cfg, "augment.geometry.rng_mode") == "pr10_numpy"
+    pr10_train = split == "train" and OmegaConf.select(cfg, "augment.geometry.rng_mode") in ("pr10_numpy", "reference_numpy")
     return NuScenesSource(os.path.join(source.info_dir, f"nuscenes_infos_{name}.pkl"),
                           path_root=OmegaConf.select(source, "path_root") or "",
                           data_root=OmegaConf.select(source, "data_root") or "",

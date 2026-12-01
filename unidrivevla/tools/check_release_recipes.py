@@ -86,6 +86,14 @@ def main():
     # Stage 3 is an explicit continuation of the released Stage 2 recipe.  Its VLM/RESPECT/projector
     # module layout must stay identical so the old DeepSpeed planning_head.* tensors can migrate by name.
     stage2 = recipe("nuscenes", "nusc_2b_stage2")
+    with initialize_config_dir(config_dir=str((ROOT / "config").resolve()), version_base=None):
+        for data, stage, expected in (("nuscenes", "stage1", ("eager", True)),
+                                      ("nuscenes", "stage2", ("sdpa", True)),
+                                      ("b2d", "stage2", ("eager", False))):
+            check_cfg = hydra_compose("train", overrides=[f"data={data}", f"stage={stage}"])
+            assert (check_cfg.profile.inference_attn_impl, check_cfg.profile.get("compile_feature_fusion", False)) == expected
+            assert check_cfg.agent.attn_implementation == "flex"
+            assert check_cfg.agent.gradient_checkpointing is True
     stage3 = recipe("nuscenes", "nusc_2b_stage3")
     expect(stage2, "profile.inference_attn_impl", "eager", "nusc_2b_stage2")
     expect(stage3, "profile.inference_attn_impl", "sdpa", "nusc_2b_stage3")
@@ -139,6 +147,22 @@ def main():
     print("ok nusc_2b_stage3 inherits adapters and Stage-2 schedule")
 
     lead = recipe("lead", "lead_stage1")
+    lead_motion = recipe("lead", "lead_stage2")
+    for cfg, name in ((lead, "lead_stage1"), (lead_motion, "lead_stage2")):
+        expect(cfg, "agent.weight_decay", 0.01, name)
+        expect(cfg, "agent.warmup_steps", 1000, name)
+        expect(cfg, "profile.warmup_in_microsteps", True, name)
+        expect(cfg, "agent.warmup_start", 0.01, name)
+        expect(cfg, "agent.min_lr_ratio", 0.05, name)
+        expect(cfg, "dataloader.sequence_split", 1, name)
+    expect(lead_motion, "agent.train_vlm", True, "lead_stage2")
+    expect(lead_motion, "agent.with_motion", True, "lead_stage2")
+    expect(lead_motion, "agent.lr", 1e-4, "lead_stage2")
+    expect(lead_motion, "profile.motion_steps", 8, "lead_stage2")
+    expect(lead_motion, "lead.infos_version", 15, "lead_stage2")
+    lead_continued = recipe("lead", "lead_stage3")
+    expect(lead_continued, "train.max_epochs", 9, "lead_stage3")
+    expect(lead_continued, "agent.checkpoint_path", "${oc.env:STAGE2_CHECKPOINT}", "lead_stage3")
     profile = lead["profile"]
     expect(lead, "agent.lr", 2e-4, "lead_stage1")
     expect(lead, "train.max_epochs", 3, "lead_stage1")
@@ -146,6 +170,21 @@ def main():
     expect(lead, "dataloader.params.batch_size", 16, "lead_stage1")
     expect(lead, "agent.with_motion", False, "lead_stage1")
     expect(lead, "agent.train_vlm", True, "lead_stage1")
+    expect(lead, "agent.attn_implementation", "eager", "lead_stage1")
+    expect(lead, "train.skip_validation", True, "lead_stage1")
+    expect(lead, "evaluator.on_end", False, "lead_stage1")
+    expect(lead, "profile.cameras", ["front_left", "front", "front_right"], "lead_stage1")
+    expect(lead, "profile.image_hw", [384, 384], "lead_stage1")
+    expect(lead, "profile.processor_use_fast", False, "lead_stage1")
+    expect(lead, "profile.ego_keypoints.num_learnable_pts", 12, "lead_stage1")
+    expect(lead, "profile.ego_keypoints.fix_scale", [[0.45, 0, 0]], "lead_stage1")
+    expect(lead, "profile.box_size_clamp", [-5.0, 5.0], "lead_stage1")
+    expect(lead, "profile.ground_height", -1.84023, "lead_stage1")
+    expect(lead, "profile.zero_velocity_classes", ["traffic_sign", "traffic_cone", "traffic_light"], "lead_stage1")
+    expect(lead, "profile.status_layout", ["speed", "acc_x", "acc_y", "rot_x", "rot_y", "steer"], "lead_stage1")
+    expect(lead, "profile.lead_route_mode", "flow_matching", "lead_stage1")
+    lead_pr10_reg = recipe("lead", "lead_stage1", "profile.lead_route_mode=regression")
+    expect(lead_pr10_reg, "profile.lead_route_mode", "regression", "lead_stage1_pr10_regression")
     if profile["horizon"] != 8 or abs(float(profile["pose_interval"]) - 0.25) > 1e-12:
         raise SystemExit(f"LEAD profile horizon/interval is {profile['horizon']}, {profile['pose_interval']}")
     print("ok lead_stage1")

@@ -72,10 +72,13 @@ def horizon(model: Any) -> int:
     sampling = getattr(model, "trajectory_sampling", None)
     if sampling is None:
         raise AttributeError(f"{type(model).__name__} must expose trajectory_sampling (num_poses, interval_length)")
-    if abs(float(sampling.interval_length) - POSE_INTERVAL_S) > 1e-6:
+    if not math.isclose(float(sampling.interval_length), POSE_INTERVAL_S, rel_tol=0.0, abs_tol=1e-6):
         raise ValueError(f"data sources provide poses every {POSE_INTERVAL_S} s, the model samples every "
                          f"{sampling.interval_length} s")
-    return int(sampling.num_poses)
+    poses = int(sampling.num_poses)
+    if poses != sampling.num_poses or poses <= 0:
+        raise ValueError("trajectory_sampling.num_poses must be a positive integer")
+    return poses
 
 
 def loader_name(cfg: Any) -> str:
@@ -247,7 +250,7 @@ class SequenceBatchSampler(Sampler):
         self.rank, self.batch_size, self.seed, self.epoch = rank, batch_size, seed, 0
         self.exact_resume = exact_resume
         self.rng_mode = rng_mode or getattr(draw, "rng_mode", "python")
-        if self.rng_mode not in ("python", "pr10_numpy"):
+        if self.rng_mode not in ("python", "pr10_numpy", "reference_numpy"):
             raise ValueError(f"unknown sequence augmentation RNG mode {self.rng_mode!r}")
         self.group_sources, self.source_sampling_weights, self.source_parents = group_sources, None, None
         if group_sources is not None:
@@ -305,10 +308,10 @@ class SequenceBatchSampler(Sampler):
                 for k, buffer in enumerate(self.buffers):
                     # PR10's GroupInBatchSampler draws skip_prob once for every slot in every batch,
                     # including when skip_prob=0 and the buffer is empty.
-                    skip = (np.random.uniform() < 0.0 and len(buffer) > 1) if self.rng_mode == "pr10_numpy" else False
+                    skip = (np.random.uniform() < 0.0 and len(buffer) > 1) if self.rng_mode != "python" else False
                     if not buffer:
                         buffer.extend(self.groups[next(self.slots[k])])
-                        if self.rng_mode == "pr10_numpy":
+                        if self.rng_mode != "python":
                             # The official sampler draws sequence_flip_prob on every refill (default 0).
                             flip_sequence = np.random.uniform() < 0.0
                             if flip_sequence:
@@ -428,12 +431,12 @@ class _SceneStreamDataset(Dataset):
         return len(self.dataset)
 
     def __getitem__(self, sample_index):
-        padding = False
-        if isinstance(sample_index, tuple):
-            index, scene_id, padding = sample_index
-        else:
-            index, scene_id = sample_index, None
+        if not isinstance(sample_index, tuple):
+            return self.dataset[sample_index]
+        index, scene_id, padding = sample_index
         sample = self.dataset[index]
+        if scene_id is None and padding:
+            return (*sample[:2], None, *sample[3:])  # independent frame used only for a collective forward
         features = dict(sample[0])
         metadata = features.get("img_metas")
         if metadata is None:
@@ -530,6 +533,8 @@ def make_loader(dataset, params, train: bool, rank: int, world: int, sequence_sp
         validate_groups()
         if sequence_split != 2:
             raise ValueError(f"PR10 nuScenes Stage-2/Stage-3 recipe requires sequence_split=2, got {sequence_split}")
+    reference_sampler = pr10_rng or bool(train and rng_mode == "reference_numpy" and callable(sequences) and sequence_split > 0)
+    if reference_sampler:
         num_workers = int(kwargs.get("num_workers") or 0)
         # Defaults are set by the dedicated Stage-2/3 YAML. Leave explicit resource overrides intact. The reference
         # worker_init_fn only runs in worker processes; with num_workers=0, transforms consume the seeded main RNG.
@@ -551,13 +556,23 @@ def make_loader(dataset, params, train: bool, rank: int, world: int, sequence_sp
             group_sources=group_sources,
             source_weights=getattr(source_dataset, "source_weights", None), exact_resume=exact_resume,
             rng_mode=rng_mode)
-        loader_type = _PR10EpochLoader if pr10_rng and not exact_resume else DataLoader
+        loader_type = _PR10EpochLoader if reference_sampler and not exact_resume else DataLoader
         return loader_type(dataset, batch_sampler=sampler, collate_fn=collate, **kwargs)
     if not train and sequences is not None:  # frames in time order, a contiguous run of sequences per rank
         order = [i for seq in sequences() for i in seq]
         per = math.ceil(len(order) / world)
         return DataLoader(dataset, sampler=order[rank * per:(rank + 1) * per], collate_fn=collate, drop_last=False,
                           **kwargs)
+    if not train and world > 1:
+        indices = range(rank, len(dataset), world)
+        if pad_eval:
+            batch_size = int(kwargs.pop("batch_size", 1))
+            batches = [indices[i:i + batch_size] for i in range(0, len(indices), batch_size)]
+            target = math.ceil(len(dataset) / (world * batch_size))
+            if len(batches) < target:
+                batches.append([(0, None, True)])
+            return DataLoader(_SceneStreamDataset(dataset), batch_sampler=batches, collate_fn=collate, **kwargs)
+        return DataLoader(dataset, sampler=indices, collate_fn=collate, drop_last=False, **kwargs)
     if train and weights is not None:
         kwargs["sampler"] = WeightedDistributedSampler(weights, rank, world, seed, visit_ids=group_sources is not None)
     elif world > 1 or (train and exact_resume):

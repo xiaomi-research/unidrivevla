@@ -12,6 +12,25 @@ from unidrivevla.data.registry import collate_dicts
 
 
 def main():
+    from unidrivevla.models.models.map.match_cost import MapQueriesCost
+
+    cost = MapQueriesCost({"type": "FocalLossCost"}, {"type": "LinesL1Cost"})
+    pred = {"lines": torch.zeros(1, 4), "scores": torch.zeros(1, 2)}
+    gt = {"lines": torch.ones(1, 4), "labels": torch.tensor([0])}
+    torch.testing.assert_close(cost(pred, gt, True), torch.tensor([[2.0]]))
+    try:
+        cost({**pred, "masks": torch.ones(1, 2)}, gt, True)
+    except ValueError as exc:
+        assert "both prediction and ground-truth" in str(exc)
+    else:
+        raise AssertionError("one-sided map masks were ignored")
+    try:
+        cost({**pred, "masks": torch.ones(1, 2)}, {**gt, "masks": torch.ones(1, 2)}, True)
+    except ValueError as exc:
+        assert "mask-aware cost" in str(exc)
+    else:
+        raise AssertionError("fixed-length matching silently ignored dynamic masks")
+
     for minimum, shape in ((128, (9,)), (64, (38, 20, 2))):
         samples, expected = [], []
         for count in (minimum + 3, 2, 0):

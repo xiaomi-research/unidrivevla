@@ -142,17 +142,24 @@ def densify(sparse):
     return grid
 
 
-def load_grid(path):
-    raw = np.load(path)
-    if getattr(raw, "files", None) is not None:
-        raw = raw["semantics"] if "semantics" in raw.files else raw[raw.files[0]]
+def load_grid(path, *, canonical=False):
+    raw = np.load(path, allow_pickle=False)
+    if isinstance(raw, np.lib.npyio.NpzFile):
+        with raw as archive:
+            key = "semantics" if canonical or "semantics" in archive.files else archive.files[0]
+            raw = archive[key]
     raw = np.asarray(raw)
-    if raw.ndim == 2 and raw.shape[1] == 2:
+    if not np.issubdtype(raw.dtype, np.integer):
+        raise ValueError(f"{path} needs integer occupancy labels")
+    if not canonical and raw.ndim == 2 and raw.shape[1] == 2:
         grid = densify(raw)
     elif raw.shape == OCC_SHAPE:
         grid = raw.astype(np.int64)
-        if grid.max() >= NUM_CLASSES:
-            grid = densify(np.stack([np.arange(grid.size), grid.reshape(-1)], axis=1))
+        if not canonical and grid.max() >= NUM_CLASSES:
+            # Dense tensors are already indexed as x, y, z. Only sparse OpenScene records use flat voxel IDs.
+            grid = np.ones(raw.shape, dtype=np.int64)
+            for label, mapped in OPENSCENE_TO_OURS.items():
+                grid[raw == label] = mapped
     else:
         raise ValueError(f"{path} has shape {raw.shape}")
     if grid.min() < 0 or grid.max() >= NUM_CLASSES:
@@ -175,7 +182,26 @@ def resolve_occ(data_root, rel):
     return None
 
 
-class NavsimOcc(Dataset):
+class OccGrids(Dataset):
+    canonical = True
+
+    def __init__(self, root):
+        if not root or not os.path.isdir(root):
+            raise FileNotFoundError(f"expected --occ-root to be a directory of token-named NPZ files: {root!r}")
+        self.files = sorted(glob.glob(os.path.join(root, "*.npz")))
+        if not self.files:
+            raise FileNotFoundError(f"no token-named occupancy NPZ files in {root}")
+
+    def __len__(self):
+        return len(self.files)
+
+    def __getitem__(self, index):
+        return torch.from_numpy(load_grid(self.files[index], canonical=self.canonical)[None])
+
+
+class NavsimOcc(OccGrids):
+    canonical = False
+
     def __init__(self, log_dir, data_root, limit=0):
         files = []
         missing = 0
@@ -201,12 +227,6 @@ class NavsimOcc(Dataset):
             )
         self.files = files
         print(f"occ files {len(files)} missing {missing}")
-
-    def __len__(self):
-        return len(self.files)
-
-    def __getitem__(self, index):
-        return torch.from_numpy(load_grid(self.files[index])[None])
 
 
 def self_check():
@@ -240,6 +260,8 @@ def main():
         self_check()
         return
 
+    if os.path.exists(args.out):
+        parser.error(f"output already exists: {args.out}; choose a new --out path")
     data = OccGrids(args.occ_root)
     loader = DataLoader(data, batch_size=args.batch_size, shuffle=True, num_workers=args.workers)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -269,7 +291,8 @@ def main():
         if stop:
             break
     os.makedirs(os.path.dirname(os.path.abspath(args.out)), exist_ok=True)
-    torch.save({"state_dict": model.state_dict()}, args.out)
+    with open(args.out, "xb") as handle:
+        torch.save({"state_dict": model.state_dict()}, handle)
     print("wrote", args.out)
 
 

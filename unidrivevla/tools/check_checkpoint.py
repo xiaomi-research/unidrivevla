@@ -317,6 +317,7 @@ def check_stage3_checkpoint_config_contract(root):
     profile_path = Path(__file__).resolve().parents[1] / "config" / "profile" / "nuscenes.yaml"
     target_profile = Profile.from_config(OmegaConf.load(profile_path))
     target_profile.prefix_max_len = 3840
+    target_profile.inference_attn_impl = "sdpa"  # this fixture models PR10 Stage 3
     target_profile.official_attention_mask = False
     target_profile.official_command_text = False
     target_profile.lr_microstep = True
@@ -640,6 +641,19 @@ def check_inference_compute_dtypes(root):
     check(restored.primary.dtype == torch.bfloat16 and restored.frozen.dtype == torch.bfloat16,
           "strict inference initialization restores trainable and frozen BF16 parameter dtypes")
     check(torch.equal(source(), restored()), "BF16 training and inference outputs match bitwise after round trip")
+    from unidrivevla.distributed.parallelize import parallelize
+    from unidrivevla.train.args import TrainArgs
+    fp32_policy = ComputeDtypePolicy()
+    with torch.no_grad():
+        fp32_policy.primary.fill_(1.00390625)
+    fp32_path = root / "fp32-compute.ckpt"
+    trainer.agent = fp32_policy
+    trainer.write_ckpt(fp32_policy.state_dict(), fp32_path)
+    reloaded = ComputeDtypePolicy(checkpoint_path=str(fp32_path)).requires_grad_(False)
+    initialize_for_inference(reloaded)
+    inference_args = TrainArgs(strategy="ddp", precision="bf16", ddp_cast_frozen_parameters=True, compile=False)
+    model = parallelize(reloaded, inference_args, SimpleNamespace(device=torch.device("cpu")), inference=True)
+    assert model.primary.dtype == torch.float32 and torch.equal(model.primary, fp32_policy.primary)
     captures = []
     def capture(tr, ckpt, tag):
         assert tr.model is tr.agent and tr.model.primary.dtype == torch.float32

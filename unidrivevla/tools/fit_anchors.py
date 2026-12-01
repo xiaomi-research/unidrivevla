@@ -155,7 +155,9 @@ def _native_motion(dataset, profile: Profile, b2d: bool, stride: int = 1) -> lis
             if label is None or not near[row] or not complete[row]:
                 continue
             delta = np.concatenate([np.zeros((1, 2)), np.cumsum(offsets[row], axis=0)], axis=0)[1:]
-            yaw = boxes[row, 6]
+            # Bench2Drive kmeans_motion.py & data/bench2drive.py remap raw converter yaw via -(raw + pi/2)
+            # before rotating into the agent frame so _agent2lidar() recovers the exact LiDAR displacement.
+            yaw = -(boxes[row, 6] + math.pi / 2) if b2d else boxes[row, 6]
             c, s = math.cos(yaw), math.sin(yaw)
             motion[label].append(np.stack([c * delta[:, 0] + s * delta[:, 1],
                                            -s * delta[:, 0] + c * delta[:, 1]], axis=1).reshape(-1))

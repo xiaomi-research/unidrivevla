@@ -2,6 +2,7 @@
 
 import ast
 import importlib.util
+import json
 import math
 import os
 from pathlib import Path
@@ -10,6 +11,7 @@ from types import SimpleNamespace
 
 import numpy as np
 
+from unidrivevla.closedloop.leaderboard_result import validate_leaderboard_result
 from unidrivevla.serve import load_runtime
 
 try:
@@ -268,6 +270,8 @@ class UniDriveVLAB2DClosedLoopAgent(autonomous_agent.AutonomousAgent):
         self.pid_metadata = None
         self._route_planner = None
         self.step = -1
+        self._metric_info = {}
+        self._metric_save_path = None
 
     def init(self):
         if not getattr(self, "_global_plan", None) or not getattr(self, "_global_plan_world_coord", None):
@@ -299,6 +303,14 @@ class UniDriveVLAB2DClosedLoopAgent(autonomous_agent.AutonomousAgent):
             self.lat_ref, self.lon_ref = 0.0, 0.0
         self._route_planner = self.route_planner_class(4.0, 50.0, lat_ref=self.lat_ref, lon_ref=self.lon_ref)
         self._route_planner.set_route(self._global_plan, True)
+        self._metric_info = {}
+        self._metric_save_path = None
+        save_root = os.environ.get("SAVE_PATH")
+        save_name = getattr(self, "save_name", None)
+        if save_root and save_name:
+            route_dir = Path(save_root) / str(save_name)
+            route_dir.mkdir(parents=True, exist_ok=True)
+            self._metric_save_path = route_dir / "metric_info.json"
 
     def run_step(self, input_data, timestamp):
         if self._route_planner is None:
@@ -360,9 +372,23 @@ class UniDriveVLAB2DClosedLoopAgent(autonomous_agent.AutonomousAgent):
         control.throttle = float(np.clip(throttle, 0.0, 0.75))
         control.brake = float(np.clip(brake, 0.0, 1.0))
         self.pid_metadata = dict(metadata, steer=control.steer)
+        self._record_metric_info()
         return control
 
+    def _record_metric_info(self, *, flush=False):
+        metric_path = getattr(self, "_metric_save_path", None)
+        get_metric = getattr(self, "get_metric_info", None)
+        if metric_path is None:
+            return
+        if callable(get_metric) and not flush:
+            self._metric_info[self.step] = get_metric()
+        if self._metric_info and (flush or self.step % 10 == 0):
+            tmp_path = metric_path.with_suffix(".json.tmp")
+            tmp_path.write_text(json.dumps(self._metric_info, indent=2), encoding="utf-8")
+            tmp_path.replace(metric_path)
+
     def destroy(self):
+        self._record_metric_info(flush=True)
         runtime = getattr(self, "runtime", None)
         if runtime is not None:
             runtime.reset()
@@ -370,3 +396,7 @@ class UniDriveVLAB2DClosedLoopAgent(autonomous_agent.AutonomousAgent):
 
 def get_entry_point():
     return "UniDriveVLAB2DClosedLoopAgent"
+
+
+if __name__ == "__main__":
+    validate_leaderboard_result(*sys.argv[1:])

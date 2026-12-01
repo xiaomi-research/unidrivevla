@@ -459,6 +459,9 @@ class MultiProfilePolicy(nn.Module):
         prefix = f"source={name}::"
         output = []
         for token in values:
+            if token is None:
+                output.append(None)
+                continue
             token = str(token)
             if token.startswith("source="):
                 if not token.startswith(prefix):
@@ -471,7 +474,7 @@ class MultiProfilePolicy(nn.Module):
         # Reuse the single-profile adapter's task and loss path, including the head's combined AR loss.
         from unidrivevla.adapters.unidrivevla import UniDriveVLAPolicy
 
-        policy = SimpleNamespace(head=head, profile=profile, training=self.training)
+        policy = SimpleNamespace(head=head, profile=profile, training=self.training, with_motion=self.with_motion)
         return UniDriveVLAPolicy.forward(policy, features, targets, tokens)
 
     def compute_loss(self, features, targets, predictions):

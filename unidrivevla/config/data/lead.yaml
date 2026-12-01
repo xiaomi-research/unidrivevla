@@ -1,12 +1,18 @@
 # @package _global_
-# The offline converter requires an explicit, disjoint list of official LEAD log names for each split.
+# PR10 annotations include navigation and separate route/speed labels.
 defaults:
   - /profile@profile: lead
   - _self_
 
 data_loader: lead
 lead:
-  cache_root: ${oc.env:LEAD_CACHE_ROOT,/data/yongkangli/LEAD/unidrivevla_cache}
+  infos_root: ${oc.env:LEAD_INFOS,/data/yongkangli/LEAD/infos}
+  infos_version: ${oc.decode:${oc.env:LEAD_INFOS_VERSION,14}}
+  trajectory_stats_path: ${oc.env:LEAD_TRAJECTORY_STATS_PATH,null}
+  data_root: ${oc.env:LEAD_DATA_ROOT,/data/yongkangli/LEAD/data}
+  map_infos: ${oc.env:LEAD_MAP_INFOS,/data/yongkangli/LEAD/infos/lead_official_map_infos.pkl}
+  perturbation_probability: 0.5
+  appearance_probability: 0.2
   train_split: train
   val_split: val
   test_split: test
@@ -18,6 +24,7 @@ train:
 stage2_max_epochs: 0
 augment: null
 dataloader:
+  sequence_split: 1
   params:
     batch_size: 16
 

@@ -92,16 +92,21 @@ def camera(view: str, path: str, intrinsic, sensor2ego, size) -> dict:
             "sensor2ego": np.asarray(sensor2ego, dtype=np.float64).reshape(4, 4), "size": tuple(int(v) for v in size)}
 
 
-def check_sample(features: Dict, targets: Dict) -> List[str]:
+def check_sample(features: Dict, targets: Dict, *, lead_pr10: bool = False) -> List[str]:
     """Contract violations of one sample; empty when it follows the contract."""
     problems = []
-    for key in ("cameras", "history_trajectory", "ego_velocity", "ego_acceleration", "ego_angular_velocity",
-                "ego_steer", "command"):
+    state = ("ego_status", "target_point_previous", "target_point", "target_point_next") if lead_pr10 else (
+        "history_trajectory", "ego_velocity", "ego_acceleration", "ego_angular_velocity", "ego_steer")
+    for key in ("cameras", "command", *state):
         if key not in features:
             problems.append(f"features lack {key}")
     if features.get("command") not in COMMANDS:
         problems.append(f"command {features.get('command')!r} is not one of {COMMANDS}")
-    if np.shape(features.get("history_trajectory")) != (4, 3):
+    if lead_pr10:
+        for key, shape in zip(state, ((6,), (2,), (2,), (2,))):
+            if np.shape(features.get(key)) != shape or not np.isfinite(features[key]).all():
+                problems.append(f"invalid {key} for PR10 LEAD")
+    elif np.shape(features.get("history_trajectory")) != (4, 3):
         problems.append(f"history_trajectory has shape {np.shape(features.get('history_trajectory'))}")
     for cam in features.get("cameras", []):
         if cam.get("view") not in VIEWS:

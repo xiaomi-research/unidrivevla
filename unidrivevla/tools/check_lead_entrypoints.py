@@ -30,261 +30,119 @@ def _module(name, **attributes):
     return module
 
 
-def _pose(x, y, z, yaw):
-    c, s = np.cos(yaw), np.sin(yaw)
-    rotation = np.array([[c, -s, 0.0], [s, c, 0.0], [0.0, 0.0, 1.0]], dtype=np.float64)
-    qz, qw = np.sin(yaw / 2), np.cos(yaw / 2)
-    return types.SimpleNamespace(
-        array=np.array([x, y, z, 0.0, 0.0, qz, qw]), rotation_matrix=rotation,
-    )
-
-
-class _CameraMetadata:
-    def __init__(self, index):
-        self.k = np.array([[300.0 + index, 0.0, 16.0], [0.0, 310.0 + index, 8.0], [0, 0, 1]], dtype=np.float64)
-        self.camera_to_imu_se3 = _pose(0.5 + index * 0.1, -0.2, 1.7, index * 0.02)
-
-    def project_to_image(self, points):
-        points = np.asarray(points, dtype=np.float64)
-        pixels = points[:, :2] / points[:, 2:3] @ self.k[:2, :2].T + self.k[:2, 2]
-        return pixels, np.ones(len(points), dtype=bool)
-
-
-class _OnlineScene:
-    @property
-    def ego_state(self):
-        raise AssertionError("LEAD inference must not read privileged ego_state/imu_se3")
-
-    @property
-    def future_ego_states(self):
-        raise AssertionError("LEAD inference must not read future ground-truth states")
-
-
 def _install_official_stubs():
-    controls = []
+    _module("carla", VehicleControl=lambda **values: types.SimpleNamespace(**values))
+    _module("leaderboard")
+    auto = _module("leaderboard.autoagents.autonomous_agent", Track=types.SimpleNamespace(SENSORS="SENSORS"))
+    _module("leaderboard.autoagents", autonomous_agent=auto)
+    _module("lead")
+    _module("lead.api")
+    _module("lead.common")
+    localization = _module("lead.common.localization")
+    gps = _module("lead.common.localization.gps", convert_gps_to_carla=lambda raw, *_: raw)
+    localization.gps = gps
+    cfg = types.SimpleNamespace(
+        expert=types.SimpleNamespace(simulation=types.SimpleNamespace(carla_fps=20),
+                                     data_collection=types.SimpleNamespace(data_save_freq=5)),
+        evaluation=types.SimpleNamespace(controller=types.SimpleNamespace(
+            sensor_agent_pop_distance_adaptive=True, sensor_agent_skip_distant_target_point=True,
+            sensor_agent_skip_distant_target_point_threshold=50.0)),
+    )
+    _module("lead.config", load_lead_config=lambda: cfg)
+    _module("lead.api.py123d_log_api", CAMERA_ID_BY_LEAD_INDEX={1: "left", 2: "front", 3: "right"},
+            localized_pose_to_se3_matrix=_pose_matrix)
 
-    class VehicleControl:
-        def __init__(self, *, steer, throttle, brake):
-            self.steer, self.throttle, self.brake = steer, throttle, brake
-            controls.append(self)
-
-    carla = _module("carla", VehicleControl=VehicleControl)
-
-    class _AgentAPI:
+    class AbstractDrivingAgent:
         def sensors(self):
-            return list(getattr(self.policy, "input_cameras", []))
+            return [{"id": f"rgb_{i}"} for i in range(1, 4)]
 
-        def tick(self, sensor_data):
-            self.compass = float(sensor_data["compass"])
-            self.tick_count += 1
-            return sensor_data
+        def _plan_target_points(self, distance):
+            assert distance == 5.0
+            return {"previous_target_point": np.array([-1., .5]), "target_point": np.array([6., .5]),
+                    "next_target_point": np.array([15., .5])}
 
-        def build_scene_data(self, _sensor_data):
-            scene = _OnlineScene()
-            scene.log_metadata = types.SimpleNamespace(log_name="entrypoint-fixture")
-            ages = np.arange(self.tick_count, dtype=np.float64) * 0.05
-            scene.past_ego_positions = np.column_stack((-2.0 * ages, np.zeros(len(ages))))
-            scene.past_ego_yaws = np.zeros(self.tick_count, dtype=np.float64)
-            scene.cameras = []
-            y, x = np.indices((16, 32))
-            for index, metadata in enumerate(self._camera_metadatas):
-                image = np.stack(((x + index) % 255, (y + 10 * index) % 255,
-                                  (x + y + 20 * index) % 255), axis=-1).astype(np.uint8)
-                scene.cameras.append(types.SimpleNamespace(
-                    image=image,
-                    metadata=metadata,
-                    timestamp=types.SimpleNamespace(time_us=1_000_000 + index * 1_000),
-                ))
-            return scene
+        @staticmethod
+        def _points_are_dense(points):
+            return False
 
     class BaseAgent:
         @staticmethod
-        def setup(agent, config, *, sensor_agent, past_window_num_iterations):
-            agent.base_setup = (config, sensor_agent, past_window_num_iterations)
-            agent.compass = 0.0
-            agent.tick_count = 0
+        def setup(agent, *_args, **_kwargs):
+            points = np.array([[0., 0., 0.], [7., 0., 0.], [16., 0., 0.]])
+            agent.gps_waypoint_planners_dict = {
+                dist: types.SimpleNamespace(target_points=points, target_point_index=1) for dist in (4.0, 5.0)
+            }
 
-    class _Hero:
-        def get_world(self):
-            return "fake-world"
-
-    class CarlaDataProvider:
-        @staticmethod
-        def get_hero_actor():
-            return _Hero()
-
-    srunner = _module("srunner")
-    scenariomanager = _module("srunner.scenariomanager")
-    provider_module = _module("srunner.scenariomanager.carla_data_provider", CarlaDataProvider=CarlaDataProvider)
-    srunner.scenariomanager = scenariomanager
-    scenariomanager.carla_data_provider = provider_module
-
-    cfg = types.SimpleNamespace(
-        expert=types.SimpleNamespace(
-            sensor_rig=types.SimpleNamespace(cameras=[object() for _ in range(6)]),
-            simulation=types.SimpleNamespace(carla_fps=20, inital_frames_delay=0),
-            data_collection=types.SimpleNamespace(data_save_freq=5),
-        )
-    )
-    camera_views = {
-        1: "front_left", 2: "front", 3: "front_right",
-        4: "back_right", 5: "back", 6: "back_left",
-    }
-
-    def build_camera_metadata(expert, _vehicle_metadata, *, perturbation_translation, perturbation_rotation):
-        assert len(expert.sensor_rig.cameras) == 6
-        assert perturbation_translation == perturbation_rotation == 0.0
-        return [_CameraMetadata(index) for index in range(6)]
-
-    def localized_pose_to_se3_matrix(position, compass):
-        x, y, z = map(float, position)
-        c, s = np.cos(compass), np.sin(compass)
-        matrix = np.eye(4, dtype=np.float64)
-        matrix[:2, :2] = [[c, -s], [s, c]]
-        matrix[:3, 3] = [x, y, z]
-        return matrix
-
-    carla_to_123d = types.SimpleNamespace(build_pinhole_camera_metadatas=build_camera_metadata)
-    autonomous_agent = types.SimpleNamespace(Track=types.SimpleNamespace(SENSORS="SENSORS"))
-    _module("leaderboard")
-    _module("leaderboard.autoagents", autonomous_agent=autonomous_agent)
-    _module("lead")
-    _module("lead.api")
-    _module("lead.api.abstract_driving_agent", AbstractDrivingAgent=_AgentAPI)
-    _module(
-        "lead.api.py123d_log_api",
-        CAMERA_ID_BY_LEAD_INDEX=camera_views,
-        CARLA_LINCOLN_MKZ_2020_METADATA=object(),
-        localized_pose_to_se3_matrix=localized_pose_to_se3_matrix,
-    )
-    _module("lead.common", carla_to_123d=carla_to_123d)
+    _module("lead.api.abstract_driving_agent", AbstractDrivingAgent=AbstractDrivingAgent)
     _module("lead.common.base_agent", BaseAgent=BaseAgent)
-    _module("lead.config", load_lead_config=lambda: cfg)
 
-    tracker_instances = []
 
-    class WaypointTracker:
-        def __init__(self, lead_config):
-            assert lead_config is cfg
-            self.calls = []
-            tracker_instances.append(self)
-
-        def step(self, plan, speed):
-            assert plan.shape == (1, 8, 2), f"WaypointTracker plan shape was {plan.shape}"
-            assert speed.shape == (1, 1), f"WaypointTracker speed shape was {speed.shape}"
-            self.calls.append((plan.array.copy(), speed.array.copy()))
-            return types.SimpleNamespace(steer=0.25, throttle=0.4, brake=0.05)
-
-    _module("lead.evaluation")
-    _module("lead.evaluation.inference")
-    _module("lead.evaluation.inference.trackers", WaypointTracker=WaypointTracker)
-    _module("py123d")
-    _module("py123d.datatypes")
-    _module("py123d.datatypes.sensors")
-    _module("py123d.datatypes.sensors.base_camera", CameraID=types.SimpleNamespace())
-
-    return cfg, carla, controls, tracker_instances
+def _pose_matrix(position, yaw):
+    pose = np.eye(4)
+    c, s = np.cos(yaw), np.sin(yaw)
+    pose[:2, :2] = [[c, -s], [s, c]]
+    pose[:2, 3] = position
+    return pose
 
 
 def _check_agent_entrypoint():
-    cfg, carla, controls, trackers = _install_official_stubs()
-    lead_module = importlib.import_module("unidrivevla.closedloop.lead")
-    lead_module = importlib.reload(lead_module)
-    client_calls = []
+    _install_official_stubs()
+    lead = importlib.reload(importlib.import_module("unidrivevla.closedloop.lead"))
+    calls = []
 
     class FakeClient:
         def __init__(self, url, timeout):
-            assert url == "http://127.0.0.1:9811"
-            assert timeout == 7.0
+            assert url == "http://127.0.0.1:9811" and timeout == 7.0
             self.reset_calls = 0
 
         def reset(self):
             self.reset_calls += 1
 
-        def predict(self, features, ego2global, timestamp, *, command):
-            assert command == "unknown"
-            assert timestamp == 1.5
-            assert np.allclose(ego2global, expected_pose)
-            assert features["command"] == "unknown" and features["timestamp"] == timestamp
-            assert np.allclose(features["ego2global"], expected_pose)
-            assert features["history_trajectory"].shape == (4, 3)
-            assert np.isfinite(features["history_trajectory"]).all()
-            assert np.allclose(
-                features["history_trajectory"],
-                [[-3.0, 0.0, 0.0], [-2.0, 0.0, 0.0], [-1.0, 0.0, 0.0], [0.0, 0.0, 0.0]],
-            )
-            assert tuple(features["cameras"]) == tuple(lead_module.LEAD_CAMERA_VIEWS)
-            client_calls.append((features, ego2global.copy(), timestamp, command))
-            return np.arange(16, dtype=np.float32).reshape(8, 2)
+        def predict(self, features, pose, timestamp, *, command):
+            calls.append(features)
+            assert command == "right" and features["command"] == command and timestamp == 0.05
+            np.testing.assert_allclose(pose, _pose_matrix([1, .5], -.25))
+            np.testing.assert_equal(features["target_point"], [6., .5])
+            np.testing.assert_allclose(features["ego_status"], [2., .1, .2, .3, .4, 0.])
+            assert list(features["cameras"]) == ["front_left", "front", "front_right"]
+            assert all(cam["image"].shape == (384,384,3) for cam in features["cameras"].values())
+            return dict(traj=np.zeros((8, 2)), pred_route=np.c_[np.arange(1., 11.), np.ones(10) * 2.],
+                        pred_target_speed_scalar=4., pred_target_speed_distribution=[0.,1.,0.,0.,0.,0.,0.,0.])
 
-    lead_module.LeadHTTPClient = FakeClient
-    yaml_module = types.ModuleType("yaml")
-    yaml_module.safe_load = lambda stream: json.load(stream)
-    torch_module = types.ModuleType("torch")
-    torch_module.float32 = "float32"
-
-    class FakeTensor:
-        def __init__(self, array):
-            self.array = np.asarray(array)
-
-        @property
-        def shape(self):
-            return self.array.shape
-
-        def unsqueeze(self, axis):
-            return FakeTensor(np.expand_dims(self.array, axis))
-
-    torch_module.from_numpy = lambda array: FakeTensor(array)
-    torch_module.tensor = lambda values, dtype=None: FakeTensor(np.asarray(values, dtype=np.float32))
-    sys.modules["yaml"] = yaml_module
-    sys.modules["torch"] = torch_module
-
-    with tempfile.TemporaryDirectory(prefix="lead-entrypoint-") as temporary:
-        config_path = Path(temporary) / "agent.yaml"
-        config_path.write_text(json.dumps({"server_url": "http://127.0.0.1:9811", "timeout": 7.0}), encoding="utf-8")
-        agent = lead_module.UniDriveVLALEADAgent()
-        agent.setup(str(config_path))
-        assert agent.base_setup == (cfg, True, 30)
-        assert agent.track == "SENSORS" and len(agent.sensors()) == 6
+    lead.LeadHTTPClient = FakeClient
+    agent = getattr(lead, lead.get_entry_point())()
+    agent._global_plan = [
+        (dict(lat=0., lon=0., z=0.), 4), (dict(lat=0., lon=0., z=0.), 5),
+        (dict(lat=7., lon=0., z=0.), 2), (dict(lat=16., lon=0., z=0.), 3),
+    ]
+    agent.noisy_lat_ref = agent.noisy_lon_ref = 0.
+    agent.compass = .25
+    agent._init = lambda: setattr(agent, "initialized", True)
+    agent.tick = lambda data: {**data, "speed": 2., "localized_position": [1., -.5]}
+    with tempfile.TemporaryDirectory() as directory:
+        config = Path(directory) / "agent.yaml"
+        config.write_text("server_url: http://127.0.0.1:9811\ntimeout: 7\n", encoding="utf-8")
+        agent.setup(str(config))
+        assert agent._route_commands == ["lane_follow", "right", "straight"]
+        assert all(spec["width"] == 384 and spec["height"] == 384 for spec in agent.sensors())
         assert agent.client.reset_calls == 1
-        assert agent.waypoint_tracker is trackers[-1]
-
-        first = agent.run_step({"compass": 0.0}, 0.0)
-        assert first.brake == 1.0 and first.throttle == 0.0 and first.steer == 0.0
-        assert not client_calls and not trackers[-1].calls
-
-        current = (4.0, -2.0, 0.0)
-        compass = 0.2
-        c, s = np.cos(compass), np.sin(compass)
-        expected_pose = np.eye(4, dtype=np.float64)
-        expected_pose[:2, :2] = [[c, -s], [s, c]]
-        expected_pose[:3, 3] = current
-        sensor_data = {"compass": compass, "localized_position": current, "speed": 7.5}
-
-        # The second observed pose is still short of the official 31-pose history; stay braked and offline.
-        warmup = agent.run_step(sensor_data, 0.05)
-        assert warmup.brake == 1.0 and warmup.throttle == 0.0 and warmup.steer == 0.0
-        assert agent.tick_count == 2 and not client_calls and not trackers[-1].calls
-
-        for expected_observed in range(3, 31):
-            warmup = agent.run_step(sensor_data, expected_observed / 20.0)
-            assert warmup.brake == 1.0 and warmup.throttle == 0.0 and warmup.steer == 0.0
-            assert agent.tick_count == expected_observed and not client_calls and not trackers[-1].calls
-
-        control = agent.run_step(sensor_data, 1.5)
-        assert len(client_calls) == 1 and len(trackers[-1].calls) == 1
-        plan, speed = trackers[-1].calls[0]
-        assert plan.shape == (1, 8, 2) and np.array_equal(plan[0], np.arange(16).reshape(8, 2))
-        assert speed.shape == (1, 1) and speed[0, 0] == 7.5
-        assert (control.steer, control.throttle, control.brake) == (0.25, 0.4, 0.05)
-        assert isinstance(control, carla.VehicleControl)
-        assert not agent.lead_config is None
+        packet = {"imu": (0, [.1, .2, 0., .3, .4, 0., .25]),
+                  **{f"rgb_{i}": (0, np.zeros((384, 384, 4), np.uint8)) for i in range(1, 4)}}
+        assert agent.run_step(packet, 0.).brake == 1.0 and not calls
+        control = agent.run_step(packet, 0.05)
+        assert len(calls) == 1 and control.steer > 0 and control.throttle == 1.0 and control.brake == 0.0
+        # At the PR10 high-speed lookahead limit, a tight bend must still index an existing point.
+        turn = lead._TFV6LateralController().step(np.c_[np.ones(10), np.arange(1., 11.)], 40.)
+        assert -1.0 <= turn <= 1.0
+        agent.destroy()
+        assert agent.client.reset_calls == 2
 
 
 def _fake_checkout(root):
     lead_root = root / "lead"
     carla_root = root / "carla"
     lead_root.joinpath("src", "lead").mkdir(parents=True)
+    lead_root.joinpath("src", "lead", "__init__.py").touch()
     carla_root.joinpath("PythonAPI").mkdir(parents=True)
     routes = root / "town13_0.xml"
     routes.write_text('<routes><route id="town13_0"><scenario type="NoScenario" /></route></routes>', encoding="utf-8")
@@ -295,19 +153,29 @@ def _fake_checkout(root):
         evaluator = variant_root / "leaderboard" / "leaderboard" / "leaderboard_evaluator.py"
         evaluator.parent.mkdir(parents=True, exist_ok=True)
         evaluator.write_text(
-            "import json, os, sys\n"
+            "import importlib, json, os, sys\n"
             "from pathlib import Path\n"
             "args = sys.argv[1:]\n"
+            "agent = Path(args[args.index('--agent') + 1])\n"
+            "sys.path.insert(0, str(agent.parent))\n"
+            "plugin = importlib.import_module(agent.stem)\n"
+            "agent_class = getattr(plugin, plugin.get_entry_point())\n"
             "checkpoint = Path(args[args.index('--checkpoint') + 1])\n"
             "record = {'argv': sys.argv, 'env': {k: os.environ.get(k) for k in ("
             "'IS_BENCH2DRIVE','SCENARIO_TYPE','BENCHMARK_ROUTE_ID','ROUTE_NUMBER','CUDA_VISIBLE_DEVICES',"
             "'CHECKPOINT_DIR','OUTPUT_DIR','EVALUATION_OUTPUT_DIR','SAVE_PATH','LEADERBOARD_ROOT',"
             "'SCENARIO_RUNNER_ROOT','ROUTES','PYTHONPATH')}, 'executable': sys.executable}\n"
+            "record.update(sdk_file=importlib.import_module('lead').__file__, agent_module=agent_class.__module__)\n"
             "Path(os.environ['LEAD_FIXTURE_EVALUATOR_RECORD']).write_text(json.dumps(record), encoding='utf-8')\n"
             "rc = int(os.environ.get('LEAD_FIXTURE_EVALUATOR_RC', '0'))\n"
             "if rc: raise SystemExit(rc)\n"
             "mode = os.environ.get('LEAD_FIXTURE_SCORE_MODE', 'valid')\n"
-            "checkpoint.write_text('{invalid' if mode == 'malformed' else json.dumps({'fixture': True}), encoding='utf-8')\n",
+            "n = int(args[args.index('--repetitions') + 1])\n"
+            "scores = {'score_composed': 0.0, 'score_route': 0.0, 'score_penalty': 1.0}\n"
+            "state = {'entry_status': 'Finished', 'eligible': True, '_checkpoint': {'progress': [n,n], "
+            "'records': [{'status': 'Completed'} for _ in range(n)], 'global_record': {'scores': scores}}}\n"
+            "if mode == 'unfinished': state.update(entry_status='Started', eligible=False)\n"
+            "checkpoint.write_text('{invalid' if mode == 'malformed' else json.dumps(state), encoding='utf-8')\n",
             encoding="utf-8",
         )
         (variant_root / "scenario_runner").mkdir(parents=True, exist_ok=True)
@@ -414,7 +282,10 @@ def _check_bash_launcher():
             ).resolve()
             assert argv[argv.index("--routes") + 1] == str(routes.resolve())
             assert argv[argv.index("--track") + 1] == "SENSORS"
-            assert argv[argv.index("--agent") + 1] == str((REPO / "unidrivevla" / "closedloop" / "lead.py").resolve())
+            entry = REPO / "unidrivevla" / "scripts" / "infer" / "unidrivevla_lead_agent.py"
+            assert argv[argv.index("--agent") + 1] == str(entry.resolve())
+            assert Path(record["sdk_file"]).resolve() == (lead_root / "src" / "lead" / "__init__.py").resolve()
+            assert record["agent_module"] == "unidrivevla.closedloop.lead"
             assert argv[argv.index("--agent-config") + 1] == str(agent_config.resolve())
             for option, expected in (
                 ("--debug", "0"), ("--resume", "0"), ("--port", "2000"),
@@ -451,6 +322,10 @@ def _check_bash_launcher():
         malformed = launch(root / "out-malformed", "standard", LEAD_FIXTURE_SCORE_MODE="malformed")
         assert malformed.returncode == 2 and "valid score JSON" in malformed.stderr
 
+        unfinished = launch(root / "out-unfinished", "bench2drive", LEAD_FIXTURE_SCORE_MODE="unfinished")
+        assert unfinished.returncode == 2 and "did not finish an eligible evaluation" in unfinished.stderr
+        assert launch(root / "out-repeated", "standard", REPETITIONS="2").returncode == 0
+
         preserved = root / "out-preserved"
         preserved.mkdir()
         keep = preserved / "keep.json"
@@ -466,7 +341,7 @@ def _check_bash_launcher():
 def main():
     _check_agent_entrypoint()
     _check_bash_launcher()
-    print("PASS: LEAD setup/first brake/next-frame helper and tracker mapping; bash launcher through pinned fake evaluator")
+    print("PASS: PR10 LEAD setup, route command/target binding, first brake and route/speed control; bash launcher through pinned fake evaluator")
     print("Synthetic CPU frontend and launcher checks only; no CARLA rollout or official score was produced.")
 
 

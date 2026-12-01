@@ -12,6 +12,7 @@ augment:
   geometry:
     rng_mode: pr10_numpy
 agent:
+  attn_implementation: sdpa  # the dedicated PR10 recipe uses dense joint attention in both stages
   checkpoint_frame: lidar  # the main nuScenes Stage 1 checkpoint uses raw LiDAR axes
   train_vlm: true
   with_motion: false

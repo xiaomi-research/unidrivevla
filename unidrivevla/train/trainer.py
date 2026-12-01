@@ -225,14 +225,15 @@ class Trainer:
         train_ds = build_split(self.cfg, self.agent, "train")
         self.train_loader = make_loader(
             train_ds, params, True, rank, world, sequence_split=int(OmegaConf.select(self.cfg, "dataloader.sequence_split") or 0),
-            seed=int(self.args.seed or 0), draw_augment=geometry(OmegaConf.select(self.cfg, "augment")),
+            seed=int(self.args.seed or 0),
+            draw_augment=None if loader_name(self.cfg) == "multidomain" else geometry(OmegaConf.select(self.cfg, "augment")),
             exact_resume=self.args.exact_resume)
         if not self.args.skip_validation:
             val_dataset = build_split(self.cfg, self.agent, "val")
             sequence_eval = callable(getattr(dataset_of(val_dataset), "sequences", None))
             self.val_loader = make_loader(val_dataset, evaluation_params(self.cfg), False, rank, world,
                                           sequence_eval=sequence_eval,
-                                          pad_eval=sequence_eval and self.args.strategy == "fsdp")
+                                          pad_eval=self.args.strategy == "fsdp")
         if OmegaConf.select(self.cfg, "vqa.enabled", default=False):
             from unidrivevla.data.tasks import TaskLoader
             from unidrivevla.data.vqa import build_vqa_loader
@@ -456,8 +457,10 @@ class Trainer:
                 self.micro += 1
                 sync = self.micro % args.grad_accum == 0
                 with gradient_sync(model, sync):
-                    out = model(features, targets, tokens)
-                    loss = out.loss
+                    offload = device.type == "cuda" and args.offload_saved_tensors
+                    with torch.autograd.graph.save_on_cpu() if offload else contextlib.nullcontext():
+                        out = model(features, targets, tokens)
+                        loss = out.loss
                     (loss / args.grad_accum).backward()
                 loss_sum += loss.detach().float()
                 loss_count += 1
@@ -728,6 +731,8 @@ class Trainer:
                                  _recursive_=False)
                 if "exact_resume" in agent_cfg:
                     agent_cfg["exact_resume"] = False
+                if "profiles" in agent_cfg and "checkpoint_frame" in agent_cfg:
+                    agent_cfg["checkpoint_frame"] = None  # this newly exported checkpoint records each source's frame
                 self.agent = instantiate(agent_cfg)
             initialize_for_inference(self.agent, restore_compute_dtypes=False)
             self.model = self.agent.to(self.ctx.device)

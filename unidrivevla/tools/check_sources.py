@@ -35,7 +35,9 @@ def expected_shapes(profile: Profile) -> dict:
     views, (height, width), points = len(profile.cameras), profile.image_hw, profile.map_points
     return {
         "img": (views, 3, height, width), "projection_mat": (views, 4, 4), "image_wh": (views, 2), "focal": (views,),
-        "ego_status": (len(profile.status_layout),), "hist_traj": (4, 2),
+        "ego_status": (len(profile.status_layout),),
+        **({"gt_ego_fut_cmd": (6,), "gt_route": (10, 2)} if profile.prompt_style == "lead_pr10"
+           else {"hist_traj": (4, 2)}),
         "gt_ego_fut_trajs": (profile.horizon, 2), "gt_ego_fut_masks": (profile.horizon,),
         "gt_bboxes_3d": (profile.max_boxes, 9), "gt_labels_3d": (profile.max_boxes,),
         "gt_agent_fut_trajs": (profile.max_boxes, profile.motion_steps, 2),
@@ -89,18 +91,22 @@ def main() -> int:
     parser.add_argument("--token")
     parser.add_argument("--old-cache", type=Path)
     args, overrides = parser.parse_known_args()
+    if args.samples < 1:
+        parser.error("--samples must be positive")
     cfg = compose(overrides)
     profile = Profile.from_config(cfg.profile)
     dataset = LOADERS[loader_name(cfg)](cfg, None, args.split)
+    if not len(dataset):
+        raise ValueError(f"empty {loader_name(cfg)} {args.split} split")
     print(f"{loader_name(cfg)} {args.split}: {len(dataset)} samples, profile {profile.name}")
     problems, shapes = [], expected_shapes(profile)
     for index in np.linspace(0, len(dataset) - 1, min(args.samples, len(dataset))).astype(int):
         features, targets, token = dataset[int(index)]
-        found = check_sample(features, targets)
+        found = check_sample(features, targets, lead_pr10=profile.prompt_style == "lead_pr10")
         head_features, head_targets = prepare_sample(features, targets, profile)
         for key, shape in shapes.items():
             value = {**head_features, **head_targets}.get(key)
-            if value is None and key in ("gt_ego_fut_trajs", "gt_bboxes_3d") and not targets:
+            if value is None and key.startswith("gt_") and not targets:
                 continue
             ragged = key in {"gt_bboxes_3d", "gt_labels_3d", "gt_agent_fut_trajs", "gt_map_pts", "gt_map_labels"}
             matches = value is not None and (tuple(value.shape) == shape or (
@@ -110,8 +116,8 @@ def main() -> int:
         for key, value in {**head_features, **head_targets}.items():
             if torch.is_tensor(value) and value.is_floating_point() and not torch.isfinite(value).all():
                 found.append(f"{key} is not finite")
-        fraction = visible_fraction(features, targets) if targets else float("nan")
-        if fraction == fraction and fraction < 0.5:
+        fraction = visible_fraction(features, targets) if "boxes" in targets else float("nan")
+        if profile.prompt_style != "lead_pr10" and fraction == fraction and fraction < 0.5:
             found.append(f"only {fraction:.0%} of the boxes within 30 m project into a camera")
         kept = lambda mask: int(head_targets[mask].sum()) if targets else 0  # noqa: E731
         if targets and kept("map_mask") > profile.max_map:

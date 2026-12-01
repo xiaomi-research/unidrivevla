@@ -185,10 +185,11 @@ check([len(loader) for loader in b2d_padded] == [5, 5, 5]
       and sum(token is None for loader in b2d_padded for _, _, tokens in loader for token in tokens) == 5,
       "B2D FSDP padding equalizes uneven scene shards without adding score rows")
 flat_loaders = openloop_loaders(FrameOnly(), 3)
-check([len(loader) for loader in flat_loaders] == [4, 4, 4]
+check([len(loader) for loader in flat_loaders] == [4, 3, 3]
       and all("stream_id" not in features["img_metas"][0]
-              for loader in flat_loaders for features, _, _ in loader),
-      "open-loop sources without sequences keep the legacy distributed-sampler path")
+              for loader in flat_loaders for features, _, _ in loader)
+      and sorted(int(t) for loader in flat_loaders for _, _, tokens in loader for t in tokens) == list(range(10)),
+      "independent open-loop frames cover the split once across uneven ranks without synthetic stream IDs")
 
 # 2. geometry: a bright pixel where a point projects, through flip and rotation
 width, height = 960, 544

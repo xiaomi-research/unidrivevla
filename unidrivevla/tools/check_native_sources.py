@@ -108,7 +108,7 @@ def main():
     assert native_b2d.delta_mean == [-0.0222, 2.0249] and native_b2d.delta_std == [0.672, 1.8586]
     assert native_ns.map_roi == native_b2d.map_roi == [30.0, 60.0]
     assert native_ns.ego_box == [0.0, 0.5, -1.06, 4.08, 1.73, 1.56, 1.5707963267948966]
-    assert native_b2d.ego_box == [0.0, 0.5, -1.095, 4.89, 1.84, 1.49, 0.0]
+    assert native_b2d.ego_box == [0.0, 0.5, -1.095, 4.89, 1.84, 1.49, 1.5707963267948966]
 
     with tempfile.TemporaryDirectory(prefix="unidrive-native-check-") as directory:
         tmp = Path(directory)
@@ -188,13 +188,19 @@ def main():
                   & (raw_lane[:, 1] > -30) & (raw_lane[:, 1] < 30))
         close(map_centres_b[0], raw_lane[inside].mean(axis=0), "B2D raw map anchor centre")
         motion_b = _native_motion(b2d_native, Profile.from_config(OmegaConf.load(profile_dir / "b2d.yaml")), True)
-        # Main kmeans_motion samples raw indices at 5-frame intervals (0.5 s): the fixture actor moves
-        # (2.0, 0.5) m in the current LiDAR frame each step, then lidar2agent applies the raw 0.2 rad box yaw.
+        # Main kmeans_motion remaps raw converter yaw via -(raw + pi/2) before lidar2agent so _agent2lidar
+        # recovers the exact LiDAR displacement (2.0, 0.5) m/step.
         step = np.arange(1, 7, dtype=np.float64)
-        c, s = np.cos(0.2), np.sin(0.2)
+        theta = -(0.2 + np.pi / 2)
+        c, s = np.cos(theta), np.sin(theta)
         expected_motion_b = np.stack([step * (2.0 * c + 0.5 * s),
                                       step * (-2.0 * s + 0.5 * c)], axis=1).reshape(-1)
         close(motion_b[0][0], expected_motion_b, "B2D native motion-anchor track")
+        recovered = np.stack([
+            c * motion_b[0][0][0::2] - s * motion_b[0][0][1::2],
+            s * motion_b[0][0][0::2] + c * motion_b[0][0][1::2],
+        ], axis=1)
+        close(recovered, np.stack([step * 2.0, step * 0.5], axis=1), "B2D motion anchor roundtrip to LiDAR")
         assert token.endswith("00010")
         eval_n, eval_e = b2d_native.eval_info(token), b2d_ego.eval_info(token)
         close(eval_n["trajectory"], eval_e["trajectory"], "B2D canonical metric trajectory")

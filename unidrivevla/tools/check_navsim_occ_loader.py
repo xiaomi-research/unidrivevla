@@ -220,6 +220,26 @@ def main(argv=None):
         parser.error("--cache-dir and --occ-root must be supplied together")
 
     profile = _profile()
+    from unidrivevla.tools.train_occ_vae import OccGrids, load_grid
+
+    with tempfile.TemporaryDirectory() as tmp:
+        grid = np.zeros((200, 200, 16), dtype=np.uint8)
+        grid[3, 7, 11] = 8
+        path = Path(tmp) / "token.npz"
+        np.savez_compressed(path, semantics=grid)
+        sample = OccGrids(tmp)[0]
+        assert sample.shape == (1, 200, 200, 16) and sample[0, 3, 7, 11] == 8
+        grid.fill(16)
+        grid[3, 7, 11] = 7
+        np.savez_compressed(path, semantics=grid)
+        raw = load_grid(path)
+        assert raw[3, 7, 11] == 4 and np.count_nonzero(raw) == 1
+        try:
+            OccGrids(tmp)[0]
+        except ValueError as exc:
+            assert "class id outside" in str(exc)
+        else:
+            raise AssertionError("canonical nine-class VAE accepted raw OpenScene labels")
     _check_synthetic(profile)
     _check_vae_path_resolution(profile)
     if args.cache_dir:

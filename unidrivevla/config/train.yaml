@@ -28,6 +28,7 @@ train:
   replicate_frozen: [head.qwen3_vl_with_expert.qwen3_vl]
   fsdp_wrap_modules: [Qwen3VLTextDecoderLayer]
   compile: false
+  offload_saved_tensors: false
   ddp_find_unused_parameters: true
   ddp_reduce_dtype: ${oc.select:agent.profile.ddp_reduce_dtype,auto}  # DDP only; native profiles match main BF16 communication
   ddp_cast_frozen_parameters: ${oc.select:agent.profile.ddp_cast_frozen_parameters,false}

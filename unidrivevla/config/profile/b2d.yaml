@@ -11,6 +11,7 @@ cameras: [front, front_left, front_right, back_left, back_right, back]
 view_tokens: ["<FRONT_VIEW>", "<FRONT_LEFT_VIEW>", "<FRONT_RIGHT_VIEW>", "<BACK_LEFT_VIEW>", "<BACK_RIGHT_VIEW>", "<BACK_VIEW>"]
 horizon: 6
 motion_steps: 6
+motion_anchor_encoder: MotionAnchorSineEncoder  # full 256-dim sine endpoint encoding for new B2D Stage 2 training
 commands: [left, right, straight, lane_follow, change_lane_left, change_lane_right]
 command_prompts: ["TURN LEFT", "TURN RIGHT", "GO STRAIGHT", "LANE FOLLOW", "CHANGE LANE LEFT", "CHANGE LANE RIGHT"]
 status_layout: [vel_x, acc_x, acc_y, rot_x, rot_y, steer]   # vel_x: the signed ego_vel[0] the official status reads
@@ -21,7 +22,7 @@ yawless_classes: [traffic_cone]
 map_classes: [Broken, Solid, SolidSolid, Center]
 map_roi: [30.0, 60.0]       # official map_roi_size=(30, 60), in native LiDAR coordinate order
 ground_height: -1.84023
-ego_box: [0.0, 0.5, -1.095, 4.89, 1.84, 1.49, 0.0] # EgoInstanceBank anchor_type='b2d'
+ego_box: [0.0, 0.5, -1.095, 4.89, 1.84, 1.49, 1.5707963267948966] # EgoInstanceBank anchor_type='b2d' has SIN_YAW/COS_YAW=[1, 0]
 train_resize: 0.6              # its data_aug_conf resize_lim: 1600 x 900 -> 960 x 540, cropped to image_hw
 anchors_dir: ${oc.env:UNIDRIVE_NATIVE_ANCHORS_ROOT,/data/yongkangli/UniDriveVLA/anchors}/native/b2d
 delta_mean: [-0.0222, 2.0249]  # official FlowPlanningLoss delta_mu, raw LiDAR order

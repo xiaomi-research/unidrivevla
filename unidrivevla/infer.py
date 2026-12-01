@@ -44,9 +44,14 @@ def restore_checkpoint_agent_config(cfg: DictConfig, checkpoint: Path, vlm_path_
         if data_loader == "multidomain" or (configured_profile and configured_profile != saved_profile):
             raise ValueError(f"checkpoint profile {saved_profile!r} does not match data={data_loader!r}")
     for override in task_overrides:
-        key = str(override).split("=", 1)[0].lstrip("+")
+        text = str(override)
+        key, has_value, raw_value = text.partition("=")
+        key = key.lstrip("+")
         if key in ("profile.inference_attn_impl", "agent.profile.inference_attn_impl"):
-            backend = OmegaConf.select(cfg, key)
+            if has_value and "${" not in raw_value:
+                backend = raw_value.strip().strip("'\"")
+            else:
+                backend = OmegaConf.select(cfg, key)
             if backend not in ("eager", "sdpa"):
                 raise ValueError("inference_attn_impl must be 'eager' or 'sdpa'")
             if target == "unidrivevla.adapters.multidomain.MultiProfilePolicy":
@@ -55,6 +60,11 @@ def restore_checkpoint_agent_config(cfg: DictConfig, checkpoint: Path, vlm_path_
             else:
                 agent.profile.inference_attn_impl = backend
     agent.checkpoint_path = str(checkpoint)
+    if target == "unidrivevla.adapters.multidomain.MultiProfilePolicy" and all(
+            profile.get("frame") in ("ego", "lidar") for profile in profiles.values()):
+        # A scalar from the old training initializer described its source weights, not every exported profile.
+        explicit_frame = any(str(o).split("=", 1)[0].lstrip("+") == "agent.checkpoint_frame" for o in task_overrides)
+        agent.checkpoint_frame = OmegaConf.select(cfg, "agent.checkpoint_frame") if explicit_frame else None
     agent.train_vlm = False
     agent.gradient_checkpointing = False
     if vlm_path_override:
@@ -62,6 +72,9 @@ def restore_checkpoint_agent_config(cfg: DictConfig, checkpoint: Path, vlm_path_
     # Trainer instantiates cfg.agent after device setup; Hydra's node-level flag keeps checkpoint data inert.
     agent._recursive_ = False
     OmegaConf.update(cfg, "agent", agent, merge=False)
+    if target != "unidrivevla.adapters.multidomain.MultiProfilePolicy" and "profile" in agent:
+        OmegaConf.update(cfg, "profile", OmegaConf.create(OmegaConf.to_container(agent.profile, resolve=True)),
+                         merge=False)
     return True
 
 
@@ -91,7 +104,7 @@ def main(cfg: DictConfig) -> None:
     ordinary = [e for e in live if e not in reference]
     if ordinary:
         initialize_for_inference(trainer.agent)
-        trainer.model = parallelize(trainer.agent, trainer.args, trainer.ctx)
+        trainer.model = parallelize(trainer.agent, trainer.args, trainer.ctx, inference=True)
         for evaluator in ordinary:
             evaluator.during_training(trainer, ckpt, "infer")
     if reference:

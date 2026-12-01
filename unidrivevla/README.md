@@ -15,7 +15,7 @@
 | NAVSIM 1.1 / 2.0 | 各自 cache/profile/agent 和对应 PDMS / EPDMS 子进程入口 | 真实训练配置和各版本官方 score replay；两个版本、split 与协议不能混报 |
 | 多来源 / 多 profile | 一个共享 Qwen/VLM 与 experts，profile 私有 head；同一 global batch 只采一个来源；单 profile checkpoint 可显式迁移 | 真实多来源 GPU 混训、收敛和最终评测；CPU 双 rank 精确续训通过 |
 | PhysicalAI-AV | 七相机 profile、官方 SDK 离线转换器、只读 canonical cache、masked planning loss | 许可数据全量转换、训练与官方评分 |
-| LEAD | SceneLoader/Py123D 离线转换器；在线传感器适配器、独立模型服务和官方 evaluator 启动器 | 许可数据转换、真实训练、CARLA rollout 和官方评分 |
+| LEAD | PR10 三相机、导航目标点、路线/速度输出、v15 物体运动训练与官方 CARLA 前端 | 真实 v15 训练集、长训和官方 CARLA 分数 |
 | VQA + planning | main JSONL AR 解析/collator、combined / alternate 调度、VQA-only 路径 | 真实语料上的多卡联合训练和生成质量 |
 | Bench2Drive CARLA / NeuroNCAP / HUGSIM | 已实现 Leaderboard、HTTP Model Node、FIFO 客户端；有合成协议与坐标检查 | simulator rollout 和官方得分均待跑 |
 
@@ -27,7 +27,7 @@
 |---|---|
 | `train.py` / `infer.py` | 训练、对已有 checkpoint 做评测 |
 | `config/` | Hydra：`train.yaml`，`agent/`，`data/`，`profile/`，`stage/stage1.yaml`，`stage/stage2.yaml` |
-| `scripts/train/run_unidrivevla_train.sh` | 单机多卡 `torchrun` 启动器 |
+| `scripts/train/run_unidrivevla_train.sh` | 单机/多机多卡 `torchrun` 启动器 |
 | `scripts/infer/` | NeuroNCAP HTTP 与 HUGSIM FIFO 模型进程启动器 |
 | `models/` | 规划头、感知 decoder、VAE；`models/ops/` 是 Deformable Aggregation 的 CUDA 扩展 |
 | `adapters/` | 把模型接到 trainer；`navsim_agent.py` 接到 NAVSIM 的缓存和打分入口 |
@@ -102,6 +102,10 @@ nuplan-devkit 是 **1.2.0**（NAVSIM `requirements.txt` 里的 git tag `nuplan-d
 
 `data/navsim.py`、`adapters/navsim_agent.py`、`eval/navsim.py`、`eval/navsim_replay.py` 用到的符号：`SensorConfig`、`AgentInput`、`Trajectory`、`SceneLoader`（2.0 多一个 `synthetic_scenes_path`）、`CacheOnlyDataset`、`Dataset`、`AbstractAgent`（2.0 的 `__init__` 要 `trajectory_sampling`）、`run_dataset_caching.py`、`run_pdm_score.py`，以及 devkit 里存在时的 `run_pdm_score_one_stage.py`（见下文“评测”）。
 
+NavHard 使用包含 `navhard_two_stage` 的官方 devkit，例如 `v2.1.2`。将它放入独立的 `navsim2.0` 目录并应用上述相机路径补丁，用 `NAVSIM_TREE=2.0` 和 `NAVSIM_DEVKIT_ROOT` 选中该目录。评分时设置 `evaluator.split=navhard_two_stage`，并使用该 split 的场景、合成片段和评分缓存。
+
+两次比较请使用相同的 checkpoint、split、devkit 和 `seed`。原版评分器通过 Python 集合枚举场景，场景顺序会影响扩散噪声分配。框架将 `seed` 传给顺序执行的评分进程，同时固定 Python 哈希、Python/NumPy/PyTorch 随机种子。直接运行 `tools/score_navsim.py` 默认使用 0，可通过数字 `PYTHONHASHSEED` 指定。`navsim_coverage.json` 记录本次使用的哈希种子。
+
 OpenScene 日志、sensor blobs、nuPlan maps 按 NAVSIM 自己的 `docs/install.md` 下载。环境变量：
 
 | 变量 | 启动器缺省 | 作用 |
@@ -141,7 +145,7 @@ OpenScene 日志、sensor blobs、nuPlan maps 按 NAVSIM 自己的 `docs/install
 | `B2D_INFOS` | `.../Bench2Drive/data/infos` | `b2d.info_dir` |
 | `B2D_ROOT` | `.../Bench2Drive/data/bench2drive` | `b2d.data_root` |
 | `PHYSICALAI_CACHE_ROOT` | `/data/yongkangli/PhysicalAI-AV/unidrivevla_cache` | `physicalai.cache_root` |
-| `LEAD_CACHE_ROOT` | `/data/yongkangli/LEAD/unidrivevla_cache` | `lead.cache_root` |
+| `LEAD_INFOS` / `LEAD_DATA_ROOT` | `/data/yongkangli/LEAD/infos` / `.../LEAD/data` | PR10 v14/v15 infos / 图像根目录 |
 
 ### NAVSIM sample cache
 
@@ -180,7 +184,9 @@ python "$NAVSIM_DEVKIT_ROOT/navsim/planning/script/run_metric_caching.py" \
   metric_cache_path="$NAVSIM_EXP_ROOT/metric_cache_navsim2.0_navtest"
 ```
 
-训练时用 `METRIC_CACHE_PATH` 传入对应版本与 split 的目录。NAVSIM 2.0 的两阶段评估使用 `navtest_two_stage`，用同名 split 单独生成 metric cache，评测时也选同一个 split。
+训练时用 `METRIC_CACHE_PATH` 传入对应版本与 split 的目录。NAVSIM 2.0 两阶段评估使用 devkit 中启用了合成场景的 split，例如 `navsafe_two_stage`。缓存与评测要使用相同的 split 和场景筛选。若 `navtest_two_stage` 在所用 devkit 中没有启用合成场景，评分会报错。
+
+含 `corresponding_original_scene` 的可信合成场景 pickle 可用 `python tools/convert.py navsim2-metadata --data-root /path/to/synthetic_scene_pickles --out-dir /path/to/synthetic_v20` 生成固定 v2.0 能读的副本。缓存时设置 `synthetic_scenes_path=/path/to/synthetic_v20`，评测时把同一覆盖传入 `evaluator.split_overrides`。转换只改关联字段名，场景和轨迹保持原值。
 
 用 NAVSIM 1.1 训练 occupancy 时，沿用上面的缓存设置，准备与样本 token 对应的 `.npz` 标注和匹配的 9 类 VAE。
 
@@ -227,6 +233,18 @@ python tools/convert.py vad -- \
 
 ### Bench2Drive
 
+原生 Bench2Drive 训练沿用 main 的 FlexAttention、NumPy 弱增强和相机顺序，解码时使用 eager attention。在 24 GB 单卡上，可将反传所需的中间张量保存到主机内存。这个选项增加 CPU 内存和传输开销，模型参数与 AdamW 状态仍在 GPU。以下短训每个阶段实际更新两次，`STAGE1_CHECKPOINT` 指向第一条命令导出的模型。
+
+```bash
+GPUS=1 DATA=b2d MAX_STEPS=2 bash scripts/train/run_unidrivevla_train.sh \
+  dataloader.params.batch_size=1 dataloader.params.num_workers=0 train.global_batch=0 train.grad_accum=1 \
+  train.offload_saved_tensors=true train.skip_validation=true evaluator.name=null
+STAGE1_CHECKPOINT=/path/to/stage1/last.ckpt GPUS=1 DATA=b2d MAX_STEPS=2 \
+  bash scripts/train/run_unidrivevla_train.sh stage=stage2 dataloader.params.batch_size=1 \
+  dataloader.params.num_workers=0 train.global_batch=0 train.grad_accum=1 train.offload_saved_tensors=true \
+  train.skip_validation=true evaluator.every_n_epochs=0 evaluator.on_end=true
+```
+
 Bench2Drive 0.0.4 是比官方转换脚本 `__main__` 里那份 base split 更新的数据发布。vendored `bench2drive_converter.py` 的 `__main__` 只跑 `generate_map`（info 两行被注释掉），并且读 `./data/splits/bench2drive_base_train_val_split.json`。不要直接跑那个 `__main__`。用 `tools/convert.py`，自己列出 clip 目录名（`B2D_ROOT/v1/<clip>` 下的文件夹名，不含 `v1/`）：
 
 ```bash
@@ -240,9 +258,9 @@ python tools/convert.py b2d \
 
 写出 `b2d_infos_train.pkl`、`b2d_infos_val.pkl` 和 `b2d_map_infos.pkl`。`--map-root` 下是各地图的 `.npz`。图像路径相对 `--data-root`。0.0.4 若 clip 命名或地图文件和 base 版不同，先确认 `v1/<clip>` 和 `maps/*.npz` 还在，再填 `--train` / `--val`。
 
-### PhysicalAI-AV 与 LEAD 的离线缓存
+### PhysicalAI-AV 的离线缓存
 
-这两个 reader 只读本仓库的 canonical cache，不会在训练进程里导入官方 SDK。先用数据各自要求的 Python/SDK 版本离线转换；明确给出的 clip/log list 决定 split，cache split 已存在时转换器会报错，不覆盖它。
+PhysicalAI-AV reader 在训练时只读本仓的 canonical cache。LEAD 的 PR10 配方直接读取原版 infos，见下一节。先用数据各自要求的 Python/SDK 版本离线转换；明确给出的 clip/log list 决定 split，cache split 已存在时转换器会报错，不覆盖它。
 
 PhysicalAI-AV 使用[官方 toolkit](https://github.com/NVlabs/physical_ai_av)和[官方数据集](https://huggingface.co/datasets/nvidia/PhysicalAI-Autonomous-Vehicles)，需要 Python >=3.11、已接受许可并在本地缓存的数据。转换器强制 HuggingFace 离线模式，不下载模型或数据：
 
@@ -260,31 +278,38 @@ python tools/convert_physicalai.py \
   --revision "$PHYSICALAI_REVISION"
 ```
 
-LEAD（[官方仓库](https://github.com/kesai-labs/lead)）转换使用 main 的 Python 3.10 环境和 py123d 0.7.0，读取官方 123D Arrow logs。train/val/test 分别提供互不重叠的 log list；不启动 CARLA：
+### LEAD PR10 训练与动作输出
+
+`data=lead stage=lead_stage1` 读取 [PR #10 的 LEAD infos][lead-pr10]，包括校准、三相机图像条、六类命令、前/当前/下一个目标点、测量车速和真值路线/速度。读取原版 v14 或由 PR10 的 `generate_lead_stage1_infos.py` 生成的 v15。启动脚本从归一化文件读取版本，并检查样本使用同一版本。模型使用配套的 `lead_det_900.npy`、`lead_map_100.npy` 和 `lead_ego_anchor.npy`。
 
 ```bash
-python tools/convert_lead.py \
-  --data-root /path/to/lead-data \
-  --cache-root /path/to/lead-cache \
-  --log-list /path/to/train-logs.txt --split train \
-  --scene-split normal_view
-python tools/convert_lead.py \
-  --data-root /path/to/lead-data \
-  --cache-root /path/to/lead-cache \
-  --log-list /path/to/val-logs.txt --split val \
-  --scene-split normal_view
+export LEAD_DATA_ROOT=/path/to/pr10-lead-data
+export LEAD_INFOS=/path/to/pr10-infos            # lead_infos_train.pkl 和它引用的分片
+export LEAD_MAP_INFOS=/path/to/lead_official_map_infos.pkl
+export UNIDRIVE_LEAD_ANCHORS_ROOT=/path/to/pr10-kmeans
+export LEAD_TRAJECTORY_STATS_PATH="$LEAD_INFOS/lead_trajectory_stats.json"
+GPUS=4 DATA=lead bash scripts/train/run_unidrivevla_train.sh stage=lead_stage1
 ```
 
-转换后，在训练环境中传入对应的 cache 目录。两个转换器只提供自车规划监督。PhysicalAI 使用 6×0.5 秒，LEAD 使用 8×0.25 秒。旧 LEAD cache 需要在新目录重新转换。开环 evaluator 报告有效轨迹点上的 `ADE`、`FDE`、覆盖时间内的整秒 `L2` 和有效样本数。LEAD 的正式闭环评分见 [LEAD 闭环运行说明](docs/LEAD_CLOSEDLOOP.md)。真实数据转换和训练仍待验收。
+PR10 Stage 1 的默认划分没有验证集，所以该配方默认不跑训练中验证和最终开环评分。有独立原始验证 split 时可传 `train.skip_validation=false evaluator.on_end=true`。
+
+训练用 `imgaug==0.4.0` 对整张三相机图像条应用 PR10 的 TFV6 外观增强。请在 LEAD 训练环境安装可选依赖 `pip install '.[lead]'`（在本包目录运行）。验证和闭环推理无需这个额外依赖。
+
+Stage 2 从 Stage 1 权重初始化，在 4 Hz 的八步检测目标上训练六种运动模式。需要 v15 infos、对应的 `lead_trajectory_stats.json` 和 PR10 的运动锚点 `lead_motion_6_4hz8step.npy` 及其同名 JSON。检测速度使用原始 XY，框中心高度采用 PR10 的开区间 `(-4, 4)` 米。Stage 3 加载 Stage 2 权重，用同一架构和新的优化器再训练 9 个 epoch。
 
 ```bash
-PHYSICALAI_CACHE_ROOT=/path/to/physicalai-cache GPUS=4 DATA=physicalai \
-  bash scripts/train/run_unidrivevla_train.sh
-LEAD_CACHE_ROOT=/path/to/lead-cache UNIDRIVE_EXTERNAL_ANCHORS_ROOT=/path/to/anchors \
-  GPUS=4 DATA=lead bash scripts/train/run_unidrivevla_train.sh stage=lead_stage1
+export LEAD_MOTION_ANCHOR="$UNIDRIVE_LEAD_ANCHORS_ROOT/lead_motion_6_4hz8step.npy"
+STAGE1_CHECKPOINT=/path/to/lead-stage1/last.ckpt GPUS=4 DATA=lead bash scripts/train/run_unidrivevla_train.sh stage=lead_stage2
+STAGE2_CHECKPOINT=/path/to/lead-stage2/last.ckpt GPUS=4 DATA=lead bash scripts/train/run_unidrivevla_train.sh stage=lead_stage3
 ```
 
-`lead_stage1` 使用 UniDriveVLA 的 Flow Matching 规划头，按 4 Hz 预测 8 个点。`UNIDRIVE_EXTERNAL_ANCHORS_ROOT` 指向训练前准备好的 anchor 目录。
+这三套 LEAD 配方以数据迭代为单位预热 1,000 步。空间路线、速度和定时轨迹用于控制，物体运动监督另行训练。CARLA 闭环成绩需要对实际路线运行官方 evaluator。
+
+动作专家接收 5 个状态 token（车速、命令、当前/前/下一个目标点），默认采用 **Cascaded Route Flow Matching**（`profile.lead_route_mode=flow_matching`）替换 PR #10 的确定性回归头：先用 Flow Matching 生成 10 点空间路线 `pred_route`，再以去噪后的空间路线为条件预测 8 档目标速度分布并用 Flow Matching 生成 8 点 4 Hz 定时轨迹 `traj`（`pred_waypoints` 直接复用 `traj`，训练时附加重叠路段上的法向一致性软约束 `loss_route_traj_consistency`）。如需复现 PR #10 原版确定性回归头，启动时加 `profile.lead_route_mode=regression`。输出 `traj`、`pred_route` 和 `pred_waypoints` 是 PR10 的原生 forward/right XY，通用 `pred_traj` 使用 forward/left 和朝向；开环评测 `evaluator.name=lead` 同时统计轨迹 `ADE`/`FDE`/`L2`、空间路线 `route_ADE`/`route_FDE` 和速度 `target_speed_MAE`。多机训练可通过 `NNODES`、`NODE_RANK`、`MASTER_ADDR` 传给 `run_unidrivevla_train.sh`。LEAD 闭环见 [运行说明](docs/LEAD_CLOSEDLOOP.md)。
+
+`python tools/check_lead_pr10.py` 直接从 `5fce121` 对照模板、投影、token、掩码、动作输出和训练损失（回归模式精确对齐）；`python tools/check_lead_flow_route.py` 验证 Cascaded Route Flow Matching 的训练/推理精确等价性、掩码与位置编码隔离、法向一致性几何梯度和开环评测。
+
+[lead-pr10]: https://github.com/xiaomi-research/UniDriveVLA/pull/10
 
 ### Anchors
 
@@ -342,7 +367,9 @@ GPUS=8 DATA=nuscenes bash scripts/train/run_unidrivevla_train.sh \
   stage=nusc_2b_stage2 train.skip_validation=true evaluator.name=null
 ```
 
-CoC 文件也可用未压缩的 `.jsonl`，token 须匹配训练集。配方是 20 epoch，每卡 batch 4、全局 batch 128、梯度裁剪 1.0。Stage 2 使用固定 PR10 NumPy 随机调用顺序、每卡 8 个 worker、关闭 pinned memory 和 persistent workers；非 PR10 配方保持原来的默认数据加载行为。Stage 2 必须使用 raw LiDAR native profile，anchor 文件要与此坐标系匹配；参见 [nuScenes anchors 指南](docs/NUSCENES_ANCHORS.md)。上面是 PR #10 的 8 卡配置。在单机 4 卡上可改 `GPUS=4`，每次更新的累积步数由 4 变成 8。示例中的 `train.skip_validation=true evaluator.name=null` 跳过训练中验证及结束后的自动评分。要在训练结束时评分，配置好下文的评分环境和验证集，去掉 `evaluator.name=null`；专用配方默认只在训练结束时运行对应 evaluator。训练后得到的 `last.ckpt` 是 native LiDAR checkpoint，供 Stage 3 和后续推理使用。后续 `infer.py` 的 `agent.checkpoint_path` 必须指向这个 native `.ckpt`，不能填 Stage 1 的 HF 导出目录。
+CoC 文件也可用未压缩的 `.jsonl`，token 须匹配训练集。配方是 20 epoch，每卡 batch 4、全局 batch 128、梯度裁剪 1.0。Stage 2 使用固定 PR10 NumPy 随机调用顺序、每卡 8 个 worker、关闭 pinned memory 和 persistent workers；公开 main 的原生 nuScenes 和 Bench2Drive 配方也按各自的相机顺序、NumPy 抽样和 worker 设置加载。Stage 2 必须使用 raw LiDAR native profile，anchor 文件要与此坐标系匹配；参见 [nuScenes anchors 指南](docs/NUSCENES_ANCHORS.md)。上面是 PR #10 的 8 卡配置。在单机 4 卡上可改 `GPUS=4`，每次更新的累积步数由 4 变成 8。示例中的 `train.skip_validation=true evaluator.name=null` 跳过训练中验证及结束后的自动评分。要在训练结束时评分，配置好下文的评分环境和验证集，去掉 `evaluator.name=null`；专用配方默认只在训练结束时运行对应 evaluator。训练后得到的 `last.ckpt` 是 native LiDAR checkpoint，供 Stage 3 和后续推理使用。后续 `infer.py` 的 `agent.checkpoint_path` 必须指向这个 native `.ckpt`，不能填 Stage 1 的 HF 导出目录。
+
+Stage 2 按 `sample_token` 读取 CoC。有效帧缺少对应记录或记录的 `cot` 为空时，沿用 PR10 的轨迹提示并只训练该帧已具备的监督。标注文件缺失、损坏、没有可用 token，或训练帧本身没有 token，都会报错。需要逐帧 CoC 监督的实验应先核对训练 split 与标注的覆盖率。
 
 PR10 Stage 3 从 Stage 2 的 UniDriveVLA checkpoint 继续，冻结 VLM 和其 adapter，关闭 CoC，启用 motion，训练 15 epoch。这里的 `STAGE2_CHECKPOINT` 是 Stage 2 训练输出中的 `last.ckpt`，不是 Stage 1 的 HF 目录。Stage 3 使用的 `motion_6.npy` 也必须存在于 checkpoint 记录的 native anchors 目录。
 
@@ -432,6 +459,10 @@ torchrun --nnodes=1 --nproc_per_node=8 --master_port=29517 train.py data=nuscene
 
 `DATA=multidomain` 会自动选择 `agent=multidomain`。默认 `config/data/multidomain.yaml` 同时配置 nuScenes、Bench2Drive 和 NAVSIM。启动前要准备三个来源的数据、缓存、anchors 和 NAVSIM devkit。
 
+混训的 nuScenes head 会继承所选配方的注意力边界、推理后端和特征融合。各来源分别配置增强，包括显式关闭增强的 NAVSIM。需要同时评测时可传 `'evaluator.name=[nuscenes_pr10,b2d,navsim]'`，并提供完整 nuScenes 评测资产和 NAVSIM 评分缓存。`nusc_2b_stage3` 的严格接续针对单一 nuScenes profile，混合权重的通用 motion 接续使用下文的 `stage=stage2`。
+
+混训时 `OCCWORLD_VAE_PATH` 指向 nuScenes 的 VAE。若要训练 NAVSIM occupancy，另外设置 `NAVSIM_OCC_VAE_PATH` 指向 9 类 VAE，并为 NAVSIM 配置对应的 token 标签目录；默认 NAVSIM 不加载 nuScenes 的 18 类解码器。
+
 ```bash
 NAVSIM_TREE=1.1 GPUS=4 DATA=multidomain bash scripts/train/run_unidrivevla_train.sh
 ```
@@ -512,7 +543,7 @@ python infer.py data=navsim agent.checkpoint_path=/path/to/navsim/last.ckpt \
   +evaluator.metric_cache_path="$NAVSIM_EXP_ROOT/metric_cache_navsim${NAVSIM_TREE}_navtest"
 ```
 
-nuScenes / Bench2Drive 的 evaluator 是开环，按本仓 main 的实际入口分别计算，结果写到 `output_dir/eval/<name>/<tag>/*_metrics.json`；重复 tag 会分配 `_run_NNN` 新目录并保留旧结果。评分子进程非零退出、缺少分数文件或分布式任一 rank 报错都会让训练/推理命令以非零码结束，具体记录在 `eval.log` / `eval_error.txt`。nuScenes strict 使用旋转自车框与原始 LiDAR 未来框；若存在 `NUSCENES_PLANNING_SEG_PKL` 或 `evaluator.seg_pkl_path` 指向的官方 segmentation PKL，还计算 main 的 loose 指标。默认寻找 `nuscenes.info_dir/planing_gt_segmentation_val`（保留官方文件名拼写）；缺少时明确标记 loose 不可用。Bench2Drive 使用当前帧经官方过滤的 actor 及 future/yaw 标签构建 ST-P3 occupancy。PhysicalAI-AV / LEAD 的 evaluator 仅计算 cache 内已标记为有效的 planning waypoint `ADE`、`FDE` 和分秒 `L2`；这些是通用开环诊断，不是官方数据集 benchmark metric。CARLA 闭环使用下面的独立官方 evaluator 入口。
+nuScenes / Bench2Drive 的 evaluator 是开环，按本仓 main 的实际入口分别计算，结果写到 `output_dir/eval/<name>/<tag>/*_metrics.json`；重复 tag 会分配 `_run_NNN` 新目录并保留旧结果。评分子进程非零退出、缺少分数文件或分布式任一 rank 报错都会让训练/推理命令以非零码结束，具体记录在 `eval.log` / `eval_error.txt`。nuScenes strict 使用旋转自车框与原始 LiDAR 未来框；若存在 `NUSCENES_PLANNING_SEG_PKL` 或 `evaluator.seg_pkl_path` 指向的官方 segmentation PKL，还计算 main 的 loose 指标。默认寻找 `nuscenes.info_dir/planing_gt_segmentation_val`（保留官方文件名拼写）；缺少时明确标记 loose 不可用。Bench2Drive 使用当前帧经官方过滤的 actor 及 future/yaw 标签构建 ST-P3 occupancy。PhysicalAI-AV / LEAD 的 evaluator 计算有效 planning waypoint `ADE`、`FDE` 和分秒 `L2`；LEAD 在提供 PR #10 infos 时额外统计空间路线 `route_ADE`、`route_FDE` 和目标速度 `target_speed_MAE`。这些是开环诊断指标，CARLA 闭环成绩使用下面的独立官方 evaluator 入口。
 
 R06 的 nuScenes `nuscenes/planning_tables` 会在 loose segmentation 可用时写两张独立表：`UniAD` 用 1/2/3 秒处的原始时刻值，`ST-P3` 用截至 1/2/3 秒的累计平均。两表的 `samples` 都是有可用 segmentation 的预测数，部分未来轨迹仍计入分母；`L2` 单位是米，`obj_col` 和 `obj_box_col` 单位是百分比，`Avg` 是三个秒数行的平均。strict 3D-box 规划使用另一组 `strict_samples`，只计未来 6 个点完整的样本；不能把 strict 与 loose 的样本数当成同一分母。表格结构化字段在开环 metrics JSON 中；其旧扁平碰撞值仍是 0–1 比例。PR10 原评分器另在日志中打印 strict 与 UniAD / ST-P3 loose 视图，`nuscenes_pr10_coverage.json` 记录 `strict_valid_samples`、`loose_tokens_scored` 和缺失/无效栅格数。
 
@@ -588,7 +619,7 @@ Stage 3 手工重评分时，把 `--version` 改成 `v1.0-mini`，并使用该 m
 
 nuScenes loose 和 Bench2Drive 开环评分依赖 `scikit-image==0.24.0`。已有环境可运行 `python tools/check_planning_metrics.py` 核对与 main 的指标计算；不要为此替换或重装 `navsim` 环境里的 MMCV。
 
-NAVSIM 1.1 用 `run_pdm_score.py`，取 `average`（PDMS）。2.0 的 `navtest` 取单阶段全帧平均；有 `run_pdm_score_one_stage.py` 时用它，固定的 v2.0（`cf08b01`）则从 `run_pdm_score.py` 取 `average_all_frames`。`navtest_two_stage` 等两阶段 split 从 `run_pdm_score.py` 取官方加权结果（EPDMS）。官方标为无效的汇总会报错。周期评分用训练中的模型生成轨迹，官方脚本在 CPU 上用 replay agent 打分。训练结束和独立推理时，官方脚本从 checkpoint 加载模型，需要对应 split 的原始数据和 metric cache。`evaluator.split` 缺省 `navtest`，`evaluator.every_n_epochs=0` 只跳过周期评分，`on_end=true` 开启训练结束评分。
+NAVSIM 1.1 用 `run_pdm_score.py`，取 `average`（PDMS）。2.0 的 `navtest` 取单阶段全帧平均，有 `run_pdm_score_one_stage.py` 时用它。固定的 v2.0（`cf08b01`）则从 `run_pdm_score.py` 取 `average_all_frames`。启用 synthetic scenes 的两阶段 split 取官方加权结果（EPDMS）。`navsim_coverage.json` 记录实际 split、协议和场景 token。缺少任何场景的 metric cache，或者 CSV 有漏评、重复、无效场景，评测会报错。周期评分用训练中的模型生成轨迹，官方脚本在 CPU 上用 replay agent 打分。训练结束和独立推理时，官方脚本从 checkpoint 加载模型，需要对应 split 的原始数据和 metric cache。`evaluator.split` 缺省 `navtest`，`evaluator.every_n_epochs=0` 只跳过周期评分，`on_end=true` 开启训练结束评分。
 
 ### Bench2Drive CARLA 闭环客户端
 
@@ -605,17 +636,21 @@ SAVE_PATH=/path/to/new-b2d-evaluation \
 GPU_RANK=0 bash scripts/infer/run_b2d.sh
 ```
 
-输出目录、record 目录和结果 JSON 必须不存在；脚本拒绝覆盖旧实验。直接交给官方 evaluator 时，设置 `--agent` 为 `closedloop/bench2drive.py`、`--agent-config` 为 checkpoint，并把 `Code` 加入 `PYTHONPATH`、`B2D_LEADERBOARD_ROOT` 指向 devkit 的 `bench2drive/leaderboard`。CPU 检查覆盖主分支像素处理、标定、命令、控制后处理及十槽状态；尚未运行 CARLA 正式评分。
+输出目录、record 目录和结果 JSON 必须不存在。启动器在官方进程退出后检查结果 JSON 的路线覆盖、评测状态和总分。直接交给官方 evaluator 时，设置 `--agent` 为 `closedloop/bench2drive.py`、`--agent-config` 为 checkpoint，并把 `Code` 加入 `PYTHONPATH`、`B2D_LEADERBOARD_ROOT` 指向 devkit 的 `bench2drive/leaderboard`。CPU 检查覆盖主分支像素处理、标定、命令、控制后处理及十槽状态。CARLA 正式评分待运行。
 
 没有 `agent_config` 的旧 Bench2Drive checkpoint 必须显式声明已经核实的坐标来源：旧 ego-axis 配方设置 `UNIDRIVE_CHECKPOINT_FRAME=ego`；原生 LiDAR 配方设置 `lidar`。旧 stage-2 checkpoint 还要设置 `UNIDRIVE_WITH_MOTION=1`。新 checkpoint 默认从 metadata 恢复架构；这两个变量可以不设置，显式值与 metadata 冲突时会拒绝加载。`UNIDRIVE_WITH_MOTION=0` 明确要求无 motion 架构，只接受 `0` 或 `1`。
 
 ### LEAD CARLA 闭环客户端
 
-`closedloop/lead.py` 在官方 LEAD 环境中复用传感器、定位和 `WaypointTracker`。`closedloop/lead_server.py` 在 `navsim` 环境加载 checkpoint。`scripts/infer/run_lead.sh` 将适配器传给官方 evaluator，支持 standard / Bench2Drive 模式。环境、checkpoint 和启动命令见 [LEAD 闭环运行说明](docs/LEAD_CLOSEDLOOP.md)。真实 CARLA rollout 和官方分数尚未验收。
+PR10 的 LEAD profile 在视觉塔使用 FlashAttention 2。推理服务使用已安装该扩展的模型环境。
+
+`closedloop/lead.py` 在官方 LEAD 环境中复用传感器与定位，使用 PR10 的 `tfv6_route_speed` 控制。`closedloop/lead_server.py` 在 `navsim` 环境加载 checkpoint。`scripts/infer/run_lead.sh` 将适配器传给官方 evaluator，支持 standard / Bench2Drive 模式。环境、checkpoint 和启动命令见 [LEAD 闭环运行说明](docs/LEAD_CLOSEDLOOP.md)。真实 CARLA rollout 和官方分数尚未验收。
 
 ### NeuroNCAP / HUGSIM 闭环客户端
 
-闭环服务只加载模型做推理，不初始化 trainer 或 DDP。NeuroNCAP 提供官方 `/alive`、`/infer`、`/reset` HTTP endpoints。新 checkpoint 的 `agent_config` 用于恢复 profile 和 stage-2 motion architecture；NeuroNCAP 固定使用 `nuscenes` profile。旧 checkpoint 没有此 metadata 时，必须用 `--checkpoint-frame ego|lidar` 声明已经核实的坐标来源；`ego` 会选择完整的旧 `nuscenes_ego` 预设，包括原来的归一化、锚点和 attention 语义，不只旋转坐标。旧 stage 2 还要加 `--with-motion`。HUGSIM shell 对应设置 `UNIDRIVE_CHECKPOINT_FRAME` 和 `UNIDRIVE_WITH_MOTION=1`。显式值不能覆盖冲突的新 checkpoint metadata。这两个闭环协议当前只接入 nuScenes 六相机配置；PhysicalAI-AV 训练 profile 使用官方七相机，包括 front-tele。NeuroNCAP 请求必须提供官方的 `images`、`ego2world`、16 项 `canbus`、微秒 `timestamp`、`command`，以及每相机 `camera2image` / `camera2ego` 和 `lidar2ego` 标定；图片按官方 renderer 的 base64 torch-saved uint8 tensor 读取，使用 `weights_only=True`。服务只返回 ego-frame `(x forward, y left)` trajectory。
+闭环服务只加载模型做推理，不初始化 trainer 或 DDP。NeuroNCAP 提供官方 `/alive`、`/infer`、`/reset` HTTP endpoints。新 checkpoint 的 `agent_config` 用于恢复 profile 和 stage-2 motion architecture；NeuroNCAP 固定使用 `nuscenes` profile。旧 checkpoint 没有此 metadata 时，必须用 `--checkpoint-frame ego|lidar` 声明已经核实的坐标来源；`ego` 会选择完整的旧 `nuscenes_ego` 预设，包括原来的归一化、锚点和 attention 语义，不只旋转坐标。旧 stage 2 还要加 `--with-motion`。HUGSIM shell 对应设置 `UNIDRIVE_CHECKPOINT_FRAME` 和 `UNIDRIVE_WITH_MOTION=1`。显式值不能覆盖冲突的新 checkpoint metadata。这两个闭环协议当前只接入 nuScenes 六相机配置；PhysicalAI-AV 训练 profile 使用官方七相机，包括 front-tele。NeuroNCAP 请求必须提供官方的 `images`、`ego2world`、16 项 `canbus`、微秒 `timestamp`、`command`，以及每相机 `camera2image` / `camera2ego` 和 `lidar2ego` 标定；图片按官方 renderer 的 base64 torch-saved uint8 tensor 读取，使用 `weights_only=True`。服务返回 ego-frame（x 向前、y 向左）规划轨迹。模型输出检测时，`aux_outputs` 同时返回车体坐标下的框、类别、置信度及可用的跟踪 ID。物体未来轨迹是相对框中心的偏移；没有运动头时写为 `null`，测 future recall 需使用有运动头的权重。
+
+NeuroNCAP 和 HUGSIM 的 nuScenes 推理按每条请求的导航指令生成文本。NeuroNCAP 要求 6 个间隔 0.5 秒的轨迹点，服务启动时检查 profile，推理后检查输出。
 
 在模型环境中启动 NeuroNCAP Model Node：
 
@@ -636,7 +671,7 @@ export HUGSIM_KINEMATIC_CONFIG=/path/to/HUGSIM/configs/sim/kinematic.yaml
 zsh /path/to/Code/unidrivevla/scripts/infer/run_hugsim.sh 0 /path/to/scenario-output
 ```
 
-真实启动需要 HUGSIM 自己建立该输出目录和两个 FIFO。CPU 检查用合成图像/标定核验坐标、相机变换、`Done` 结束和 FIFO 类型；当前没有运行 NeuroNCAP 或 HUGSIM simulator，也没有报告它们的 benchmark 分数。[NeuroNCAP Model Node](https://github.com/atonderski/neuro-ncap/blob/main/docs/framework.md) · [HUGSIM closed-loop protocol](https://github.com/hyzhou404/HUGSIM/blob/main/closed_loop.py) · [HUGSIM camera calibration](https://github.com/hyzhou404/HUGSIM/blob/main/configs/sim/nuscenes_camera.yaml)。
+真实启动需要 HUGSIM 自己建立该输出目录和两个 FIFO。CPU 检查用合成图像/标定核验坐标、相机变换、`Done` 结束和 FIFO 类型；这些协议测试不产生 simulator 分数。NeuroNCAP 无运动头的权重如需评测当前帧检测，在相应的 evaluator 版本中关闭 future recall。[NeuroNCAP Model Node](https://github.com/atonderski/neuro-ncap/blob/main/docs/framework.md) · [HUGSIM closed-loop protocol](https://github.com/hyzhou404/HUGSIM/blob/main/closed_loop.py) · [HUGSIM camera calibration](https://github.com/hyzhou404/HUGSIM/blob/main/configs/sim/nuscenes_camera.yaml)。
 
 ## 检查
 
@@ -690,7 +725,9 @@ $PY -B $CHECKER --root $BUNDLE --native-anchors $ANCHORS --vqa-image $IMAGE \
 | `python tools/check_task_schedule.py` | CPU：联合 loss 求和、VQA 数据循环和任务顺序；不是完整网络多卡验证 |
 | `python tools/check_multidomain.py` | CPU、tiny stub：共享骨干/私有 heads、source routing、同质 batch、checkpoint 迁移与参数去重；不构造 Qwen 全模型 |
 | `python tools/check_peft_trainability.py` | CPU、tiny HF mock：真实 wrapper 构造和 WASP 注入、冻结、梯度、优化器及状态恢复 |
-| `python tools/check_lead_closedloop.py` | CPU 合成输入：LEAD 标定、历史、独立 HTTP 协议、控制/启动器契约；不运行 CARLA |
+| `python tools/check_lead_pr10.py` | CPU 对照 PR10 原始函数：三相机投影、命令/目标点 token、动作输出和损失（回归模式精确对齐） |
+| `python tools/check_lead_flow_route.py` | CPU：LEAD Cascaded Route Flow Matching 训练/推理精确等价、掩码/位置隔离、法向一致性梯度、开环路线/速度评测与 `infer.py` 配置恢复 |
+| `python tools/check_lead_closedloop.py` | CPU 合成输入：PR10 三相机、命令/目标点 RPC、模型返回字段；不运行 CARLA |
 | `python tools/check_lead_entrypoints.py` | CPU、官方 API stub：前端生命周期、控制器调用和 shell→官方 evaluator 启动契约 |
 | `python tools/check_release_recipes.py` | CPU：实际 Hydra 合成后的 nuScenes 2B without-ego、LEAD Stage 1 和通用配方 |
 | `python tools/check_nuscenes_pr10_eval.py` | CPU：预测导出、场景分片和官方评分接口校验 |
@@ -716,18 +753,18 @@ $PY -B $CHECKER --root $BUNDLE --native-anchors $ANCHORS --vqa-image $IMAGE \
 | `python tools/check_official_heads.py` | 改 planning head 的 prompt、状态输入或 profile 开关之后。CPU，训练 env。导入官方 nuScenes / Bench2Drive head（mmcv、mmdet 用桩模块代替），对同一批输入比对 tokenized prompt、状态特征，以及 `head_kwargs` 生成的 occ query、历史 token、delta 归一化、关键点来源、log-size clamp。官方仓库根目录由 `NUSCENES_OFFICIAL` / `B2D_OFFICIAL` 指定 |
 | `python tools/check_official_b2d.py --samples 6` | 改 Bench2Drive 数据源或 `prepare_sample` 之后。CPU，专用 data env（mmcv 1.7.2）与 `requirements-data.txt` 声明的纯 Python 配置依赖；缺少时可放到隔离目录并通过 `PYTHONPATH` 提供，不要替换或重装 mmcv。对比官方 `Bench2DriveDataset` 和 pipeline，字段同上，另含 `ego_status_mask`；官方源码目录由 `OFFICIAL_B2D` 指定 |
 
-`tools/train_occ_vae.py` 是在 NAVSIM occupancy 网格上训练 `VAERes3D`（`--occ-root` 缺省 `NAVSIM_OCC_ROOT`，`--out` 缺省 `OCCWORLD_VAE_PATH` 或 `occvae_navsim.pth`）。nuScenes 配方用的是外部的 OccWorld `occvae_latest.pth`，不是这个脚本的输出。`--self-check` 只查 loss 和稀疏网格，不读数据。
+`python tools/train_occ_vae.py --occ-root /path/to/occ --out /path/to/new_navsim_vae.pth` 在 NAVSIM 的九类占据网格上训练 `VAERes3D`。输入目录中每个 `<token>.npz` 的 `semantics` 是 `(200, 200, 16)` 的整数数组，类别范围为 0 到 8。`--out` 需要新文件路径；`--max-steps 1` 可做一次真实更新。`--self-check` 单独验证损失和稀疏网格转换。nuScenes 配方使用其自己的 18 类 OccWorld 权重。
 
 ## 配置开关
 
-- `data=navsim|nuscenes|b2d|multidomain|physicalai|lead`，`stage=stage1|stage2|nusc_2b_stage2|lead_stage1`。`DATA=multidomain` 启动器会自动选 `agent=multidomain`。直接调用 `train.py` 时需要指定该 agent。
+- `data=navsim|nuscenes|b2d|multidomain|physicalai|lead`，`stage=stage1|stage2|nusc_2b_stage2|nusc_2b_stage3|lead_stage1|lead_stage2|lead_stage3`。`DATA=multidomain` 启动器会自动选 `agent=multidomain`。直接调用 `train.py` 时需要指定该 agent。
 - `agent.train_vlm`：stage 1 为 true（视觉塔 + LoRA）。stage 2 为 false。
 - `agent.with_motion`：stage 2 为 true。
 - `profile.ar_loss_weight`：main nuScenes `0.1`、main Bench2Drive `1.0`；旧 `b2d_ego` checkpoint profile 保持 `0.1`。`profile.enable_knowledge_insulation` 是另一项显式开关，不会随该权重默认开启。
 - `profile.lr_microstep`：main native nuScenes/B2D profile 开启，按 micro-batch 更新学习率；旧 ego-frame 与 NAVSIM profile 默认按 optimizer step 更新。warmup micro-step horizon 按运行时 `grad_accum` 计算。
 - `agent.lora`：`r=64`，`lora_alpha=128`，`lora_dropout=0`，`bias=none`。
 - `agent.lr` / `weight_decay` / `warmup_steps` / `warmup_start` / `min_lr_ratio`：nuScenes stage 1 是 `2e-4`、`1e-7`、125、`1/3`、`1e-3`。Bench2Drive 在 `config/data/b2d.yaml` 里改成 `weight_decay=0.01`、`warmup_steps=250`、`warmup_start=0.01`、`min_lr_ratio=0.05`。`vlm_lr_mult=0.5`。Native profile 的 LR scheduler 按 micro-step 更新以匹配 main；旧 ego-frame profile 保留旧 optimizer-step 行为。
-- `agent.attn_implementation`：`sdpa` 或 `flex`。
+- `agent.attn_implementation`：`eager`、`sdpa` 或 `flex`（LEAD `flow_matching` 模式使用 `eager` 或 `sdpa`）。
 - `agent.gradient_checkpointing`：stage 1 开。stage 2 关（冻结的 VLM 走缓存前缀）。
 - `agent.cache_frozen_prefix`：VLM 冻结时把前缀当 KV cache。`train_vlm=true` 时不用。
 - `train.strategy=ddp`（`precision=native` 不能配 FSDP2）。`train.grad_clip=1.0` 对齐 main 默认 DeepSpeed JSON 的有效设置；该运行路径绕过 MMCV 的 `optimizer_config.grad_clip`，不能只按配置文件中的 None/5 判断实际裁剪。

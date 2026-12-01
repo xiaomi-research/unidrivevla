@@ -36,6 +36,7 @@ class EgoInstanceBank(nn.Module):
             plan_anchor=None,
             feat_grad=True,
             ego_box=None,
+            ego_anchor=None,
     ):
         """ego_box (x, y, z, length, width, height, yaw) places the ego anchor in the training frame; without it
         anchor_type picks the nuScenes / Bench2Drive LiDAR-frame anchors."""
@@ -54,7 +55,12 @@ class EgoInstanceBank(nn.Module):
         nus_ego_anchor = [[0, 0.5, -1.84 + 1.56/2, np.log(4.08), np.log(1.73), np.log(1.56), 1, 0, 0, 0, 0]]
         b2d_ego_anchor = [[0, 0.5, -1.84 + 1.49/2, np.log(4.89), np.log(1.84), np.log(1.49), 1, 0, 0, 0, 0]]
 
-        if ego_box is not None:
+        if ego_anchor is not None:
+            loaded = np.load(ego_anchor, allow_pickle=False)
+            if loaded.shape != (1, 11) or not np.isfinite(loaded).all():
+                raise ValueError("PR10 LEAD ego anchor must be finite [1, 11]")
+            self.anchor = nn.Parameter(torch.as_tensor(loaded, dtype=torch.float32), requires_grad=anchor_grad)
+        elif ego_box is not None:
             x, y, z, length, width, height, yaw = ego_box
             box = [[x, y, z, np.log(length), np.log(width), np.log(height), np.sin(yaw), np.cos(yaw), 0, 0, 0]]
             self.anchor = nn.Parameter(torch.tensor(box, dtype=torch.float32), requires_grad=False)
@@ -77,7 +83,7 @@ class EgoInstanceBank(nn.Module):
                 nn.Conv2d(self.embed_dims, self.embed_dims, 3, stride=2, padding=1, bias=False),
                 nn.BatchNorm2d(self.embed_dims),
                 nn.ReLU(),
-                nn.AdaptiveAvgPool2d(1),
+                nn.AvgPool2d(kernel_size) if ego_anchor is not None else nn.AdaptiveAvgPool2d(1),
             )
 
         if plan_anchor is not None:

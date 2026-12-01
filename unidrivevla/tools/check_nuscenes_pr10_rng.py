@@ -339,6 +339,19 @@ def _check_loader_gate():
 
 
 def main():
+    # Native B2D uses the same upstream six-draw contract with its measured limits.
+    b2d = OmegaConf.load(Path(__file__).resolve().parents[1] / "config/data/b2d.yaml")
+    state = np.random.get_state()
+    try:
+        draw = geometry(b2d.augment)
+        for seed in (3, 17, 29, 47):
+            np.random.seed(seed)
+            expected = _pr10_augmentation()
+            next_draw = np.random.random()
+            np.random.seed(seed)
+            assert draw() == expected and np.random.random() == next_draw
+    finally:
+        np.random.set_state(state)
     _check_sampler_diff()
     _check_worker_seed()
     _check_sequence_boundaries()

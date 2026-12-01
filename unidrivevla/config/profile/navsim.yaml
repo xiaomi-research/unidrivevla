@@ -7,6 +7,7 @@ view_tokens: ["<FRONT_VIEW>", "<FRONT_LEFT_VIEW>", "<LEFT_VIEW>", "<BACK_LEFT_VI
               "<FRONT_RIGHT_VIEW>", "<RIGHT_VIEW>", "<BACK_RIGHT_VIEW>", "<BACK_VIEW>"]
 horizon: 8
 motion_steps: 10          # navtrain scenes hold 10 future frames
+motion_anchor_encoder: MotionAnchorSineEncoder  # full 256-dim sine endpoint encoding (avoids SparseBox3DEncoder 11-dim slice)
 commands: [right, left, straight, unknown]
 command_prompts: ["TURN RIGHT ", "TURN LEFT  ", "GO STRAIGHT", "UNKNOWN    "]
 status_layout: [vel_x, vel_y, acc_x, acc_y]

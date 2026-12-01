@@ -9,6 +9,7 @@ b2d:
   map_types: ${profile.map_classes}
 
 agent:                   # the official Bench2Drive stage-1 recipe
+  attn_implementation: flex
   weight_decay: 0.01
   warmup_steps: 250      # its 1000 mmcv iterations under 4-step accumulation
   warmup_start: 0.01
@@ -17,8 +18,14 @@ train:
   max_epochs: 10
   ema_decay: 0.0         # no EMAHook
 stage2_max_epochs: 5
+stage2_gradient_checkpointing: true
+dataloader:
+  params:
+    num_workers: ${dataloader.params.batch_size}
+    pin_memory: false
+    persistent_workers: false
 augment:
-  geometry: {flip_p: 0.5, rotate_deg: 5.4}   # its ResizeCropFlipImage (rand_flip, rot_lim)
+  geometry: {flip_p: 0.5, rotate_deg: 5.4, rng_mode: reference_numpy}
   photometric: true                           # its PhotoMetricDistortionMultiViewImage
 
 evaluator:

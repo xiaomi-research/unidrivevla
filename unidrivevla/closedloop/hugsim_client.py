@@ -2,7 +2,6 @@
 
 import argparse
 import errno
-import io
 import json
 import logging
 import os
@@ -33,6 +32,38 @@ def _fifo_mode(path):
         raise PermissionError(f"simulator FIFO is not owned by this user: {path}")
 
 
+class _FIFOMessage:
+    """File interface for one bounded pickle. A short pipe read is only a fragment."""
+
+    def __init__(self, reader):
+        self.reader = reader
+        self.deadline = time.monotonic() + reader.timeout
+        self.remaining = MAX_FIFO_MESSAGE
+
+    def read(self, size):
+        if not 0 <= size <= self.remaining:
+            raise ValueError("HUGSIM FIFO message exceeds 128 MiB")
+        buffer = self.reader.buffer
+        while len(buffer) < size:
+            self.reader.fill(self.deadline)
+        data = bytes(buffer[:size])
+        del buffer[:size]
+        self.remaining -= size
+        return data
+
+    def readline(self):
+        buffer = self.reader.buffer
+        start = 0
+        while True:
+            end = buffer.find(b"\n", start)
+            if end >= 0:
+                return self.read(end + 1)
+            start = len(buffer)
+            if start >= self.remaining:
+                raise ValueError("HUGSIM FIFO message exceeds 128 MiB")
+            self.reader.fill(self.deadline)
+
+
 class PickleFIFOReader:
     """Read trusted simulator messages with an idle timeout and a size bound."""
 
@@ -47,36 +78,17 @@ class PickleFIFOReader:
         self.buffer = bytearray()
 
     def read(self):
-        deadline = time.monotonic() + self.timeout
-        while True:
-            if self.buffer:
-                stream = io.BytesIO(self.buffer)
-                try:
-                    value = pickle.Unpickler(stream).load()
-                except EOFError:
-                    value = None
-                except pickle.UnpicklingError as exc:
-                    if "truncated" not in str(exc).lower() and "ran out of input" not in str(exc).lower():
-                        raise
-                    value = None
-                if value is not None or stream.tell() > 0:
-                    consumed = stream.tell()
-                    if consumed <= 0:
-                        raise pickle.UnpicklingError("empty pickle payload")
-                    del self.buffer[:consumed]
-                    return value
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                raise TimeoutError("timed out waiting for HUGSIM obs_pipe data")
-            ready, _, _ = select.select([self.fd], [], [], remaining)
-            if not ready:
-                raise TimeoutError("timed out waiting for HUGSIM obs_pipe data")
-            data = os.read(self.fd, 1024 * 1024)
-            if not data:
-                raise EOFError("HUGSIM obs_pipe closed")
-            self.buffer.extend(data)
-            if len(self.buffer) > MAX_FIFO_MESSAGE:
-                raise ValueError("HUGSIM FIFO message exceeds 128 MiB")
+        return pickle.Unpickler(_FIFOMessage(self)).load()
+
+    def fill(self, deadline):
+        remaining = max(0.0, deadline - time.monotonic())
+        ready, _, _ = select.select([self.fd], [], [], remaining)
+        if not ready or remaining == 0:
+            raise TimeoutError("timed out waiting for HUGSIM obs_pipe data")
+        data = os.read(self.fd, 1024 * 1024)
+        if not data:
+            raise EOFError("HUGSIM obs_pipe closed")
+        self.buffer.extend(data)
 
     def close(self):
         os.close(self.fd)

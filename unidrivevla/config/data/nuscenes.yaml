@@ -3,6 +3,8 @@ defaults:
   - /profile@profile: nuscenes
 
 data_loader: nuscenes
+profile:
+  inference_attn_impl: ${oc.select:nuscenes.inference_attn_impl,eager}
 nuscenes:
   info_dir: ${oc.env:NUSCENES_INFOS,/data/yongkangli/UniDriveVLA/nuScenes/data/infos}
   path_root: ${oc.env:NUSCENES_PATH_ROOT,/data/yongkangli/UniDriveVLA/nuScenes}
@@ -13,6 +15,7 @@ nuscenes:
   occ_root: ${oc.env:NUSCENES_OCC_ROOT}
 
 agent:
+  attn_implementation: flex
   vae_path: ${oc.env:OCCWORLD_VAE_PATH}
 
 train:                   # the official stage-1 recipe (the optimizer's is the agent's default)
@@ -21,8 +24,14 @@ train:                   # the official stage-1 recipe (the optimizer's is the a
   # checkpoints are the trained weights
   ema_decay: 0.0
 stage2_max_epochs: 15
+stage2_gradient_checkpointing: true
+dataloader:
+  params:
+    num_workers: 8
+    pin_memory: false
+    persistent_workers: false
 augment:
-  geometry: {flip_p: 0.5, rotate_deg: 5.4}   # its ResizeCropFlipImage (rand_flip, rot_lim)
+  geometry: {flip_p: 0.5, rotate_deg: 5.4, rng_mode: reference_numpy}
   photometric: true                           # its PhotoMetricDistortionMultiViewImage
 
 evaluator:

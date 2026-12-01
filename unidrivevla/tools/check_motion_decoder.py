@@ -297,25 +297,30 @@ def check_stage3_motion_encoder_and_ego_anchor():
 
     legacy = Profile.from_config(OmegaConf.to_container(OmegaConf.load(config_root / "nuscenes_ego.yaml"),
                                                          resolve=True))
-    b2d = Profile.from_config(OmegaConf.to_container(OmegaConf.load(config_root / "b2d.yaml"), resolve=True))
-    for unchanged in (legacy, b2d):
+    b2d_ego = Profile.from_config(OmegaConf.to_container(OmegaConf.load(config_root / "b2d_ego.yaml"), resolve=True))
+    for unchanged in (legacy, b2d_ego):
         bank = build_ego_bank(unchanged)
         torch.testing.assert_close(bank.anchor[0, 6:8], torch.tensor([0.0, 1.0]), rtol=0, atol=0)
         assert head_kwargs(unchanged, "unused-vlm", None, train_vlm=False,
                            with_motion=True)["unified_decoder_cfg"]["motion_anchor_encoder"]["type"] \
             == "SparseBox3DEncoder"
+    b2d = Profile.from_config(OmegaConf.to_container(OmegaConf.load(config_root / "b2d.yaml"), resolve=True))
+    torch.testing.assert_close(build_ego_bank(b2d).anchor[0, 6:8], torch.tensor([1.0, 0.0]), rtol=1e-6, atol=1e-6)
+    assert head_kwargs(b2d, "unused-vlm", None, train_vlm=False,
+                       with_motion=True)["unified_decoder_cfg"]["motion_anchor_encoder"]["type"] \
+        == "MotionAnchorSineEncoder"
 
     lead_cfg = OmegaConf.to_container(OmegaConf.load(config_root / "lead.yaml"), resolve=False)
     lead_cfg["delta_mean"], lead_cfg["delta_std"] = [0.0, 0.0], [1.0, 1.0]
     lead = Profile.from_config(lead_cfg)
-    lead_decoder = head_kwargs(lead, "unused-vlm", None, train_vlm=False,
-                               with_motion=True)["unified_decoder_cfg"]
     assert lead.ego_box[-1] == 0.0
     if lead.prompt_style == "lead_pr10":
+        lead_decoder = head_kwargs(lead, "unused-vlm", None, False, False)["unified_decoder_cfg"]
         assert Path(lead_decoder["ego_instance_bank"]["ego_anchor"]).name == "lead_ego_anchor.npy"
     else:
         torch.testing.assert_close(build_ego_bank(lead).anchor[0, 6:8], torch.tensor([0.0, 1.0]), rtol=0, atol=0)
-    assert lead_decoder["motion_anchor_encoder"]["type"] == "SparseBox3DEncoder"
+        assert head_kwargs(lead, "unused-vlm", None, False, True)["unified_decoder_cfg"][
+            "motion_anchor_encoder"]["type"] == "SparseBox3DEncoder"
 
 
 def check_policy_inference_contract():

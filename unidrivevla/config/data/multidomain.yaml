@@ -14,15 +14,21 @@ profiles:
     prefix_max_len: ${oc.select:profile.prefix_max_len,3740}
     official_attention_mask: ${oc.select:profile.official_attention_mask,true}
     official_command_text: ${oc.select:profile.official_command_text,true}
+    perception_first_token_boundary: ${oc.select:profile.perception_first_token_boundary,true}
+    inference_attn_impl: ${oc.select:profile.inference_attn_impl,${oc.select:nuscenes.inference_attn_impl,eager}}
+    compile_feature_fusion: ${oc.select:profile.compile_feature_fusion,true}
+    motion_anchor_encoder: ${oc.select:profile.motion_anchor_encoder,null}
 
 # This mixed dataset only supplies CoC supervision for nuScenes.
 agent:
   head_overrides:
     b2d:
+      vae_path: null
       canbus_sft_prompt: false
       coc_language_prompt: false
       coc_jsonl_path: null
     navsim:
+      vae_path: ${oc.env:NAVSIM_OCC_VAE_PATH,null}
       canbus_sft_prompt: false
       coc_language_prompt: false
       coc_jsonl_path: null
@@ -34,13 +40,16 @@ multidomain:
       loader: nuscenes
       weight: 1.0
       augment:
-        geometry: {flip_p: 0.5, rotate_deg: 5.4}
+        geometry:
+          flip_p: 0.5
+          rotate_deg: 5.4
+          rng_mode: ${oc.select:augment.geometry.rng_mode,reference_numpy}
         photometric: true
     - name: b2d
       loader: b2d
       weight: 1.0
       augment:
-        geometry: {flip_p: 0.5, rotate_deg: 5.4}
+        geometry: {flip_p: 0.5, rotate_deg: 5.4, rng_mode: reference_numpy}
         photometric: true
     - name: navsim
       loader: navsim

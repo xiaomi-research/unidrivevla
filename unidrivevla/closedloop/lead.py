@@ -1,8 +1,7 @@
 """LEAD Leaderboard front end for a separate UniDriveVLA HTTP server.
 
 Protocol source pinned at LEAD main 3764f79698922896638638df8062f2e064034610.
-This file uses LEAD's BaseAgent sensor/localization path and WaypointTracker;
-the official evaluator is launched by scripts/infer/run_lead.sh.
+Send PR10's measured status and navigation, and track its route and speed outputs.
 """
 
 from collections import deque
@@ -19,6 +18,8 @@ from unidrivevla.closedloop.lead_protocol import (
     LEAD_CAMERA_VIEWS,
     LeadHTTPClient,
 )
+from unidrivevla.closedloop.lead_pr10_control import _TFV6LateralController, _control_with_tfv6_route_speed
+from unidrivevla.lead_pr10 import COMMANDS, LEAD_CAMERA_CALIBRATION, LIDAR_TO_EGO, NAV_FIELDS, pr10_camera
 
 try:
     import carla
@@ -26,14 +27,11 @@ try:
     from lead.api.abstract_driving_agent import AbstractDrivingAgent
     from lead.api.py123d_log_api import (
         CAMERA_ID_BY_LEAD_INDEX,
-        CARLA_LINCOLN_MKZ_2020_METADATA,
         localized_pose_to_se3_matrix,
     )
-    from lead.common import carla_to_123d
+    from lead.common.localization import gps
     from lead.common.base_agent import BaseAgent
     from lead.config import load_lead_config
-    from lead.evaluation.inference.trackers import WaypointTracker
-    from py123d.datatypes.sensors.base_camera import CameraID
 
     _LEAD_IMPORT_ERROR = None
 except ImportError as exc:  # Permit CPU protocol tests without a CARLA/LEAD installation.
@@ -43,7 +41,7 @@ except ImportError as exc:  # Permit CPU protocol tests without a CARLA/LEAD ins
     _LEAD_IMPORT_ERROR = exc
 
 
-CAMERA_IDS = tuple(CAMERA_ID_BY_LEAD_INDEX[index] for index in range(1, 7)) if _LEAD_IMPORT_ERROR is None else ()
+CAMERA_IDS = tuple(CAMERA_ID_BY_LEAD_INDEX[index] for index in range(1, 4)) if _LEAD_IMPORT_ERROR is None else ()
 
 
 def _agent_config_path(value):
@@ -62,8 +60,6 @@ class UniDriveVLALEADAgent(AbstractDrivingAgent):
             raise RuntimeError("LEAD/CARLA Python API is unavailable in this frontend environment") from _LEAD_IMPORT_ERROR
         import yaml
 
-        from unidrivevla.data.lead import lead_inference_features
-
         config_path = _agent_config_path(path_to_conf_file)
         with config_path.open(encoding="utf-8") as stream:
             config = yaml.safe_load(stream)
@@ -73,8 +69,6 @@ class UniDriveVLALEADAgent(AbstractDrivingAgent):
             raise ValueError("LEAD agent-config requires server_url")
 
         self.lead_config = load_lead_config()
-        if len(self.lead_config.expert.sensor_rig.cameras) != LEAD_CAMERA_COUNT:
-            raise ValueError("current UniDriveVLA LEAD profile requires the official six-camera rig")
         if len(CAMERA_IDS) != LEAD_CAMERA_COUNT or len(LEAD_CAMERA_VIEWS) != LEAD_CAMERA_COUNT:
             raise RuntimeError("LEAD camera API mapping is incomplete")
         if LEAD_HORIZON * LEAD_POSE_INTERVAL_S != 2.0:
@@ -90,16 +84,58 @@ class UniDriveVLALEADAgent(AbstractDrivingAgent):
         BaseAgent.setup(self, self.lead_config, sensor_agent=True, past_window_num_iterations=30)
         self.lidar_sweep_queue = deque(maxlen=0)
         self.radar_sweep_queue = deque(maxlen=0)
-        self._camera_metadatas = carla_to_123d.build_pinhole_camera_metadatas(
-            self.lead_config.expert,
-            CARLA_LINCOLN_MKZ_2020_METADATA,
-            perturbation_translation=0.0,
-            perturbation_rotation=0.0,
-        )
-        self.waypoint_tracker = WaypointTracker(self.lead_config)
+        self.lateral_controller = _TFV6LateralController()
+        self._route_commands = self._bind_route_commands()
         self.client = LeadHTTPClient(config["server_url"], config.get("timeout", 60.0))
         self.client.reset()
-        self._lead_inference_features = lead_inference_features
+
+    def sensors(self):
+        sensors = super().sensors()
+        for spec in sensors:
+            camera_id = spec["id"]
+            if camera_id not in {"rgb_1", "rgb_2", "rgb_3"}:
+                continue
+            calibration = LEAD_CAMERA_CALIBRATION[int(camera_id[-1])]
+            x, y, z = calibration["pos"]
+            roll, pitch, yaw = calibration["rot"]
+            spec.update(x=x, y=y, z=z, roll=roll, pitch=pitch, yaw=yaw,
+                        width=384, height=384, fov=calibration["fov"])
+        return sensors
+
+    def _bind_route_commands(self):
+        # The SDK planner drops RoadOptions. Keep the commands on its deduplicated index.
+        points, commands = [], []
+        for gps_point, command in self._global_plan:
+            lat_lon = np.array([gps_point["lat"], gps_point["lon"], gps_point["z"]])
+            point = gps.convert_gps_to_carla(lat_lon, self.noisy_lat_ref, self.noisy_lon_ref)
+            if points and np.allclose(points[-1][:2], point[:2]):
+                continue
+            points.append(point)
+            value = int(getattr(command, "value", command))
+            commands.append(COMMANDS[value - 1] if 1 <= value <= len(COMMANDS) else "lane_follow")
+        if not points:
+            raise ValueError("PR10 LEAD needs a route with navigation commands")
+        for distance in (5.0, 4.0):
+            planner = self.gps_waypoint_planners_dict.get(distance)
+            if (planner is None or planner.target_points.shape != np.shape(points)
+                    or not np.allclose(planner.target_points, points)):
+                raise ValueError(f"LEAD route commands cannot be aligned with the {distance:g} m planner")
+        return commands
+
+    def _pr10_navigation(self):
+        controller = self.lead_config.evaluation.controller
+        distance = 5.0
+        points = self._plan_target_points(distance)
+        if controller.sensor_agent_pop_distance_adaptive and self._points_are_dense(points):
+            distance = 4.0
+            points = self._plan_target_points(distance)
+        if (controller.sensor_agent_skip_distant_target_point
+                and np.linalg.norm(points["next_target_point"])
+                > controller.sensor_agent_skip_distant_target_point_threshold):
+            points["next_target_point"] = points["target_point"]
+        index = self.gps_waypoint_planners_dict[distance].target_point_index
+        return self._route_commands[index], dict(zip(
+            NAV_FIELDS, (points["previous_target_point"], points["target_point"], points["next_target_point"])))
 
     def _init(self):
         from srunner.scenariomanager.carla_data_provider import CarlaDataProvider
@@ -113,54 +149,52 @@ class UniDriveVLALEADAgent(AbstractDrivingAgent):
         self._scenario = scenario
 
     def compute_control(self, prediction, features):
-        import torch
-
-        waypoints = np.asarray(prediction, dtype=np.float32)
-        if waypoints.shape != (LEAD_HORIZON, 2) or not np.isfinite(waypoints).all():
-            raise ValueError(f"UniDriveVLA LEAD prediction must be finite {LEAD_HORIZON}x2 at 0.25 s intervals")
-        tensor = torch.from_numpy(np.ascontiguousarray(waypoints)).unsqueeze(0)
-        speed = torch.tensor([[float(features["speed"])]], dtype=torch.float32)
-        control = self.waypoint_tracker.step(tensor, speed)
-        return carla.VehicleControl(steer=float(control.steer), throttle=float(control.throttle),
-                                    brake=float(control.brake))
+        steer, throttle, brake, _ = _control_with_tfv6_route_speed(
+            prediction["pred_route"], prediction["pred_target_speed_scalar"],
+            prediction["pred_target_speed_distribution"], features["speed"], self.lateral_controller)
+        if brake < 0.05 or throttle > brake:
+            brake = 0.0
+        return carla.VehicleControl(steer=float(steer), throttle=float(throttle), brake=float(brake))
 
     def run_step(self, sensor_data, timestamp, vehicle=None):
-        self.step += 1
-        if not self.initialized:
+        import cv2
+
+        first_frame = not self.initialized
+        if first_frame:
             self._init()
-            self.control = carla.VehicleControl(steer=0.0, throttle=0.0, brake=1.0)
-            self.tick(sensor_data)
-            return self.control
+        self.step += 1
+        imu = np.asarray(sensor_data["imu"][1], dtype=np.float32)
+        cameras = {}
+        for i, view in enumerate(LEAD_CAMERA_VIEWS, 1):
+            raw = np.asarray(sensor_data[f"rgb_{i}"][1])
+            rgb = cv2.cvtColor(raw[:, :, :3], cv2.COLOR_BGR2RGB)
+            ok, frame = cv2.imencode(".jpg", rgb, [cv2.IMWRITE_JPEG_QUALITY, 30])
+            if not ok:
+                raise ValueError(f"cannot encode PR10 LEAD image {view}")
+            pixels = cv2.imdecode(frame, cv2.IMREAD_COLOR)
+            cal = LEAD_CAMERA_CALIBRATION[i]
+            cam = pr10_camera(view, pixels, cal["pos"], cal["rot"][2], cal["fov"])
+            cam["sensor2ego"] = LIDAR_TO_EGO @ cam["sensor2ego"]
+            cameras[view] = cam
 
         sensor_data = self.tick(sensor_data)
-        scene_data = self.build_scene_data(sensor_data)
-        required_history = round(1.5 * self.lead_config.expert.simulation.carla_fps) + 1
-        observed_history_length = len(scene_data.past_ego_positions)
-        if observed_history_length < required_history:
+        if first_frame:
             self.control = carla.VehicleControl(steer=0.0, throttle=0.0, brake=1.0)
             return self.control
-        current_pose = localized_pose_to_se3_matrix(sensor_data["localized_position"], self.compass)
+
+        position = np.asarray(sensor_data["localized_position"])[:2] * [1.0, -1.0]
+        current_pose = localized_pose_to_se3_matrix(position, -self.compass)
         timestamp_s = self.step / self.lead_config.expert.simulation.carla_fps
-        # This is explicitly the current GNSS/IMU-localized pose; the privileged imu_se3 label is never read.
-        scene_data.driving_meta = {"localized_ego_state_se3": current_pose}
-        features = self._lead_inference_features(
-            scene_data,
-            ego2global=current_pose,
-            timestamp_seconds=timestamp_s,
-        )
-        if features.get("command") != "unknown":
-            raise ValueError("LEAD inference features must use the canonical 'unknown' command")
-        if (not np.isclose(float(features["timestamp"]), timestamp_s)
-                or not np.allclose(features["ego2global"], current_pose)):
-            raise ValueError("LEAD feature builder changed the supplied localized pose or tick timestamp")
-        if np.shape(features.get("history_trajectory")) != (4, 3):
-            raise ValueError("LEAD feature builder must provide the trained 4x3 localized history")
-        plan = self.client.predict(features, current_pose, timestamp_s, command="unknown")
-        control = self.compute_control(plan, {"speed": sensor_data["speed"]})
-        if self.step < self.lead_config.expert.simulation.inital_frames_delay:
-            control = carla.VehicleControl(steer=0.0, throttle=0.0, brake=1.0)
-        self.control = control
-        return control
+        speed = float(sensor_data["speed"])
+        if imu.ndim != 1 or imu.size < 7 or not np.isfinite(imu[:6]).all():
+            raise ValueError("PR10 LEAD needs measured accelerometer and gyro inputs")
+        previous_control = getattr(self, "control", None)
+        status = [speed, imu[0], imu[1], imu[3], imu[4], getattr(previous_control, "steer", 0.0)]
+        command, navigation = self._pr10_navigation()
+        features = dict(cameras=cameras, command=command, ego_status=status, **navigation)
+        plan = self.client.predict(features, current_pose, timestamp_s, command=command)
+        self.control = self.compute_control(plan, {"speed": speed})
+        return self.control
 
     def destroy(self, results=None):
         client = getattr(self, "client", None)

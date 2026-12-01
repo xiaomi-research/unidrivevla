@@ -42,6 +42,44 @@ def waypoint_metrics(samples):
     return result
 
 
+def lead_extra_metrics(samples):
+    """Score LEAD spatial route checkpoints (10x2) and target-speed scalar when present."""
+    route_errors, route_final, speed_errors = [], [], []
+    route_samples = 0
+    for token, prediction, info in samples:
+        if not isinstance(prediction, dict):
+            continue
+        pred_route = prediction.get("pred_route")
+        gt_route = info.get("route")
+        if pred_route is not None and gt_route is not None:
+            pr = np.asarray(pred_route, dtype=np.float64)
+            gr = np.asarray(gt_route, dtype=np.float64)
+            if pr.ndim != 2 or pr.shape != gr.shape or pr.shape[1] != 2:
+                raise ValueError(f"invalid LEAD route shape for {token}: pred={pr.shape}, gt={gr.shape}")
+            if not np.isfinite(pr).all() or not np.isfinite(gr).all():
+                raise ValueError(f"non-finite LEAD route for {token}")
+            dists = np.linalg.norm(pr - gr, axis=1)
+            route_errors.extend(dists.tolist())
+            route_final.append(float(dists[-1]))
+            route_samples += 1
+        pred_speed = prediction.get("pred_target_speed_scalar")
+        gt_speed = info.get("target_speed")
+        if pred_speed is not None and gt_speed is not None:
+            ps = float(np.asarray(pred_speed).item())
+            gs = float(np.asarray(gt_speed).item())
+            if not (np.isfinite(ps) and np.isfinite(gs)):
+                raise ValueError(f"non-finite LEAD target speed for {token}")
+            speed_errors.append(abs(ps - gs))
+    metrics = {}
+    if route_errors:
+        metrics["route_samples"] = route_samples
+        metrics["route_ADE"] = float(np.mean(route_errors))
+        metrics["route_FDE"] = float(np.mean(route_final))
+    if speed_errors:
+        metrics["target_speed_MAE"] = float(np.mean(speed_errors))
+    return metrics
+
+
 class ExternalPlanningEvaluator(OpenLoopEvaluator):
     def score(self, samples):
         return {f"{self.source}/{key}": value for key, value in waypoint_metrics(samples).items()}
@@ -55,3 +93,45 @@ class PhysicalAIEvaluator(ExternalPlanningEvaluator):
 @register("lead")
 class LEADEvaluator(ExternalPlanningEvaluator):
     source = "lead"
+
+    def during_training(self, trainer, ckpt, tag: str) -> None:
+        import json
+        import logging
+        from unidrivevla.adapters import predict
+        from unidrivevla.eval.registry import fresh_eval_dir
+
+        select_policy = getattr(trainer.agent, "policy_for_source", None)
+        policy = select_policy(self.source) if callable(select_policy) else trainer.agent
+        sampling = policy.trajectory_sampling
+        predictions = predict(
+            trainer.model, self.eval_loader(trainer), trainer.ctx,
+            steps=sampling.num_poses, extra_keys=("pred_route", "pred_target_speed_scalar"),
+        )
+        if not trainer.ctx.is_main:
+            return
+        out_dir = None
+        try:
+            out_dir = fresh_eval_dir(self.root, tag)
+            samples = [(token, pred, self.dataset.eval_info(token)) for token, pred in predictions.items()]
+            metrics = self.score(samples)
+            with open(out_dir / f"{self.source}_metrics.json", "x", encoding="utf-8") as stream:
+                json.dump(metrics, stream, indent=2, allow_nan=False)
+            self.results.append((tag, metrics))
+        except Exception as exc:
+            message = f"{type(exc).__name__}: {exc}"
+            if out_dir is not None:
+                try:
+                    with open(out_dir / "eval_error.txt", "x", encoding="utf-8") as stream:
+                        stream.write(message + "\n")
+                except OSError:
+                    pass
+            logging.getLogger(__name__).exception("%s evaluation %s failed", self.source, tag)
+            location = f", see {out_dir}" if out_dir is not None else ""
+            self.results.append((tag, {"error": message + location}))
+
+    def score(self, samples):
+        traj_samples = [(tok, pred["pred_traj"] if isinstance(pred, dict) else pred, info)
+                        for tok, pred, info in samples]
+        metrics = waypoint_metrics(traj_samples)
+        metrics.update(lead_extra_metrics(samples))
+        return {f"{self.source}/{key}": value for key, value in metrics.items()}

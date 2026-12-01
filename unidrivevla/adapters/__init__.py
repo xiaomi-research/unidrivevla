@@ -26,6 +26,7 @@ emit the canonical sample and benchmarks read only `pred_traj`, so adding either
 import contextlib
 import copy
 import inspect
+import random
 from typing import Dict, Optional
 
 import numpy as np
@@ -47,19 +48,27 @@ def load_checkpoint_agent_config(checkpoint):
         return None
     if not isinstance(metadata, dict) or metadata.get("_target_") not in AGENT_TARGETS:
         raise ValueError("checkpoint agent_config must name a supported UniDriveVLA policy")
-    profile = metadata.get("profile")
-    if (metadata["_target_"] == "unidrivevla.adapters.unidrivevla.UniDriveVLAPolicy"
-            and isinstance(profile, dict)
+    multi = metadata["_target_"] == "unidrivevla.adapters.multidomain.MultiProfilePolicy"
+    profile = (metadata.get("profiles") or {}).get("nuscenes") if multi else metadata.get("profile")
+    options = {**metadata, **((metadata.get("head_overrides") or {}).get("nuscenes") or {})} if multi else metadata
+    if (isinstance(profile, dict) and profile.get("name") == "nuscenes" and profile.get("frame") == "lidar"
+            and profile.get("prefix_max_len") == 3740 and profile.get("official_attention_mask") is True
+            and metadata.get("vlm_variant") == "2b" and type(metadata.get("with_motion")) is bool):
+        profile.setdefault("inference_attn_impl", "sdpa" if metadata["with_motion"] else "eager")
+        profile.setdefault("compile_feature_fusion", True)
+    if (isinstance(profile, dict)
             and profile.get("name") == "nuscenes" and profile.get("frame") == "lidar"
             and profile.get("prefix_max_len") == 3840 and len(profile.get("status_layout") or ()) == 10
-            and metadata.get("vlm_variant") == "2b" and metadata.get("canbus_sft_prompt") is False
+            and metadata.get("vlm_variant") == "2b" and options.get("canbus_sft_prompt") is False
             and metadata.get("llm_wasp") and metadata.get("visual_wasp")):
-        if metadata.get("with_motion") is False and metadata.get("coc_language_prompt") is True:
+        if metadata.get("with_motion") is False and options.get("coc_language_prompt") is True:
             profile.setdefault("inference_attn_impl", "eager")
             profile.setdefault("compile_feature_fusion", True)
+            profile.setdefault("perception_first_token_boundary", False)
         elif (metadata.get("with_motion") is True
               and metadata.get("checkpoint_transition") == "nusc_2b_stage2_to_stage3"):
             profile.setdefault("compile_feature_fusion", True)
+            profile.setdefault("perception_first_token_boundary", False)
     return metadata
 
 
@@ -226,9 +235,55 @@ def _reset_temporal_state(policy):
                 reset()
 
 
+def _snapshot_rng_state():
+    cuda_states = None
+    if torch.cuda.is_available() and torch.cuda.is_initialized():
+        cuda_states = torch.cuda.get_rng_state_all()
+    return (random.getstate(), np.random.get_state(), torch.get_rng_state(), cuda_states)
+
+
+def _restore_rng_state(state):
+    py_state, np_state, cpu_state, cuda_states = state
+    random.setstate(py_state)
+    np.random.set_state(np_state)
+    torch.set_rng_state(cpu_state)
+    if cuda_states is not None and torch.cuda.is_available() and torch.cuda.is_initialized():
+        torch.cuda.set_rng_state_all(cuda_states)
+
+
+def _seed_eval_rng(seed: int):
+    seed = int(seed)
+    random.seed(seed)
+    np.random.seed(seed % (2 ** 32))
+    torch.manual_seed(seed)
+    if torch.cuda.is_available() and torch.cuda.is_initialized():
+        torch.cuda.manual_seed_all(seed)
+
+
+def _sync_batchnorm_buffers(targets):
+    """Align multi-rank BatchNorm running buffers to rank 0 (matching exported checkpoints) and return snapshots."""
+    if not (dist.is_available() and dist.is_initialized() and dist.get_world_size() > 1):
+        return []
+    seen = set()
+    snapshots = []
+    for target in targets:
+        if not isinstance(target, nn.Module):
+            continue
+        for module in target.modules():
+            if id(module) in seen or not isinstance(module, nn.modules.batchnorm._BatchNorm):
+                continue
+            seen.add(id(module))
+            for attr in ("running_mean", "running_var", "num_batches_tracked"):
+                buf = getattr(module, attr, None)
+                if torch.is_tensor(buf):
+                    snapshots.append((buf, buf.detach().clone()))
+                    dist.broadcast(buf, src=0)
+    return snapshots
+
+
 @contextlib.contextmanager
-def isolated_evaluation_state(model, runtime_policy=None):
-    """Run an extra eval pass from empty temporal caches, then restore live state and every module mode.
+def isolated_evaluation_state(model, runtime_policy=None, *, eval_seed=None):
+    """Run an extra eval pass from empty temporal caches, isolated RNG, and unified BN buffers, then restore all.
 
     Runtime tensor snapshots stay on their original device and temporarily duplicate cache memory.
     """
@@ -248,33 +303,104 @@ def isolated_evaluation_state(model, runtime_policy=None):
                     mode_modules.add(id(module))
                     modes.append((module, module.training))
     snapshots = _runtime_snapshots(policy)
+    rng_state = _snapshot_rng_state()
+    bn_snapshots = _sync_batchnorm_buffers(targets)
     try:
         if snapshots:
             _reset_temporal_state(policy)
+        if eval_seed is not None:
+            _seed_eval_rng(eval_seed)
         model.eval()
         yield
     finally:
         try:
-            for load, state in snapshots:
-                load(state)
+            with torch.no_grad():
+                for buf, saved in bn_snapshots:
+                    buf.copy_(saved)
         finally:
-            for module, training in modes:
-                module.training = training
+            try:
+                for load, state in snapshots:
+                    load(state)
+            finally:
+                try:
+                    _restore_rng_state(rng_state)
+                finally:
+                    for module, training in modes:
+                        module.training = training
+
+
+def checked_trajectories(output, count, steps=None):
+    poses = output["pred_traj"]
+    if (not torch.is_tensor(poses) or not poses.is_floating_point() or poses.ndim != 3
+            or poses.shape[0] != count or poses.shape[1] == 0 or poses.shape[2] != 3
+            or (steps is not None and poses.shape[1] != steps)):
+        raise ValueError(f"invalid pred_traj shape or dtype for {count} frames, expected {steps or 'T'} poses with x/y/yaw")
+    values = poses.detach().float().cpu().numpy()
+    if not np.isfinite(values).all():
+        raise ValueError("pred_traj contains non-finite poses")
+    return values
 
 
 @torch.no_grad()
-def predict(model, loader, ctx) -> Optional[Dict[str, np.ndarray]]:
-    """`pred_traj` of every sample of `loader` (each rank runs its shard), gathered into {token: poses} on rank 0;
-    None on the other ranks."""
+def predict(model, loader, ctx, *, steps=None, extra_keys=(), eval_seed=None) -> Optional[Dict[str, object]]:
+    """`pred_traj` (and optional `extra_keys`) of every sample of `loader`, gathered on rank 0; None on other ranks."""
     from unidrivevla.data import DevicePrefetcher
     from unidrivevla.distributed.parallelize import check_eval_loader
 
     check_eval_loader(model, loader, ctx)
-    mine: Dict[str, np.ndarray] = {}
-    with isolated_evaluation_state(model):
+    extra_keys = tuple(extra_keys)
+    mine: Dict[str, object] = {}
+    error = None
+    with isolated_evaluation_state(model, eval_seed=eval_seed):
         for features, _, tokens in DevicePrefetcher(loader, ctx.device):
-            predictions = model(features)["pred_traj"].float().cpu().numpy()
-            mine.update((token, pose) for token, pose in zip(tokens, predictions) if token is not None)
-    gathered = [None] * ctx.world_size if ctx.is_main else None
-    dist.gather_object(mine, gathered, dst=0, group=ctx.gloo_group())
-    return {token: poses for part in gathered for token, poses in part.items()} if ctx.is_main else None
+            result = model(features)
+            if error is None:  # all ranks must finish their scheduled forwards before exchanging failures
+                try:
+                    predictions = checked_trajectories(result, len(tokens), steps)
+                    extras = {}
+                    for key in extra_keys:
+                        value = result.get(key)
+                        if value is None:
+                            continue
+                        array = value.detach().float().cpu().numpy() if torch.is_tensor(value) else np.asarray(value, dtype=np.float32)
+                        if len(array) != len(tokens) or not np.isfinite(array).all():
+                            raise ValueError(f"invalid or non-finite {key!r} prediction")
+                        extras[key] = array
+                    for index, (token, pose) in enumerate(zip(tokens, predictions)):
+                        if token is None:
+                            continue
+                        if not isinstance(token, str) or not token or token in mine:
+                            raise ValueError(f"empty or repeated evaluation token {token!r}")
+                        if extra_keys:
+                            item = {"pred_traj": pose}
+                            for key, array in extras.items():
+                                item[key] = array[index]
+                            mine[token] = item
+                        else:
+                            mine[token] = pose
+                except (ValueError, KeyError, TypeError) as exc:
+                    error = str(exc)
+    gathered = [(mine, error)]
+    if ctx.world_size > 1:
+        gathered = [None] * ctx.world_size if ctx.is_main else None
+        dist.gather_object((mine, error), gathered, dst=0, group=ctx.gloo_group())
+    merged = {}
+    if ctx.is_main:
+        for part, failure in gathered:
+            duplicates = merged.keys() & part.keys()
+            if failure or duplicates:
+                error = failure or f"repeated prediction across ranks for {next(iter(duplicates))!r}"
+                break
+            merged.update(part)
+        dataset = getattr(loader, "dataset", None)
+        if not error and not merged:
+            error = "evaluation produced no frames"
+        if not error and dataset is not None and len(merged) != len(dataset):
+            error = f"evaluation covered {len(merged)}/{len(dataset)} frames"
+    if ctx.world_size > 1:
+        status = [error]
+        dist.broadcast_object_list(status, src=0, group=ctx.gloo_group())
+        error = status[0]
+    if error:
+        raise ValueError(error)
+    return merged if ctx.is_main else None

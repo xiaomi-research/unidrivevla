@@ -153,6 +153,10 @@ def main():
     with tempfile.TemporaryDirectory(prefix="unidrivevla-eval-") as temp:
         for mode in ("exit7", "missing", "valid"):
             run_case(Path(temp) / mode, mode)
+        no_ckpt = CpuEvaluator(Path(temp) / "no-checkpoint", "valid")
+        no_ckpt.on_end = True
+        absent = no_ckpt.finish(Path(temp) / "absent.ckpt")
+        assert absent[0][0] == "final" and "missing final evaluation checkpoint" in absent[0][1]["error"]
         cancel_case(Path(temp) / "cancel")
         mp.spawn(rank_check, args=(str(Path(temp) / "rendezvous"),), nprocs=2, join=True)
         for mode in ("exit7", "missing"):

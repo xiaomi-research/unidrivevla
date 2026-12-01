@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # UniDriveVLA training on one data source, inside the training env (its python and torchrun on PATH).
-#   DATA=navsim|nuscenes|b2d  NAVSIM_TREE=1.1|2.0  GPUS=1  MAX_STEPS=0  MASTER_PORT=29517
+#   DATA=navsim|nuscenes|b2d|multidomain|physicalai|lead  NAVSIM_TREE=1.1|2.0  GPUS=1  NNODES=1  NODE_RANK=0  MAX_STEPS=0  MASTER_ADDR=127.0.0.1  MASTER_PORT=29517
 #   CACHE=1 (navsim) builds the sample cache first with NAVSIM's run_dataset_caching.py; CACHE_OVERRIDES adds to it
 #   TRAIN_TEST_SPLIT (navtrain)  CACHE_PATH  METRIC_CACHE_PATH (navsim PDMS)
 #   NAVSIM_DEVKIT_ROOT  OPENSCENE_DATA_ROOT  NUPLAN_MAPS_ROOT  NUPLAN_MAP_VERSION  NAVSIM_EXP_ROOT
@@ -35,11 +35,14 @@ export PYTORCH_CUDA_ALLOC_CONF="${PYTORCH_CUDA_ALLOC_CONF:-expandable_segments:T
 # One ID is inherited by every torchrun rank and gives every invocation its own Hydra provenance directory.
 UNIDRIVE_RUN_ID="${UNIDRIVE_RUN_ID:-$(python -c 'import uuid; print(uuid.uuid4().hex[:16])')}"
 export UNIDRIVE_RUN_ID
-UNIDRIVE_INVOCATION_ID="$(python -c 'import uuid; print(uuid.uuid4().hex[:16])')"
+UNIDRIVE_INVOCATION_ID="${UNIDRIVE_INVOCATION_ID:-$(python -c 'import uuid; print(uuid.uuid4().hex[:16])')}"
 export UNIDRIVE_INVOCATION_ID
 export UNIDRIVE_RUN_MODE=train
 
 GPUS="${GPUS:-1}"
+NNODES="${NNODES:-1}"
+NODE_RANK="${NODE_RANK:-0}"
+MASTER_ADDR="${MASTER_ADDR:-127.0.0.1}"
 MASTER_PORT="${MASTER_PORT:-29517}"
 ARGS=("data=${DATA}")
 if [[ "${DATA}" == "multidomain" ]]; then
@@ -47,6 +50,14 @@ if [[ "${DATA}" == "multidomain" ]]; then
 fi
 if [[ "${MAX_STEPS:-0}" != "0" ]]; then
   ARGS+=("train.max_steps=${MAX_STEPS}")
+fi
+
+if [[ "${DATA}" == "lead" ]]; then
+  stats=$(python -m unidrivevla.data.lead_pr10 "${LEAD_TRAJECTORY_STATS_PATH:?set LEAD_TRAJECTORY_STATS_PATH to PR10 lead_trajectory_stats.json}")
+  mapfile -t lead_stats <<< "${stats}"
+  export LEAD_DELTA_MEAN="${lead_stats[0]}"
+  export LEAD_DELTA_STD="${lead_stats[1]}"
+  export LEAD_INFOS_VERSION="${lead_stats[2]}"
 fi
 
 if [[ "${DATA}" == "navsim" || "${DATA}" == "multidomain" ]]; then
@@ -66,4 +77,8 @@ if [[ "${DATA}" == "navsim" || "${DATA}" == "multidomain" ]]; then
   fi
 fi
 
-torchrun --nnodes=1 --nproc_per_node="${GPUS}" --master_port="${MASTER_PORT}" "${ROOT}/train.py" "${ARGS[@]}" "$@"
+TORCHRUN_ARGS=(--nnodes="${NNODES}" --nproc_per_node="${GPUS}" --master_port="${MASTER_PORT}")
+if [[ "${NNODES}" != "1" ]]; then
+  TORCHRUN_ARGS+=(--node_rank="${NODE_RANK}" --master_addr="${MASTER_ADDR}")
+fi
+torchrun "${TORCHRUN_ARGS[@]}" "${ROOT}/train.py" "${ARGS[@]}" "$@"

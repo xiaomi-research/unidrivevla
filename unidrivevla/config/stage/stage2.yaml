@@ -6,6 +6,10 @@ agent:
   with_motion: true
   train_vlm: false
   lr: 1.0e-4
-  gradient_checkpointing: false   # frozen VLM prefix; measure full-model speed and memory on the target GPU
+  gradient_checkpointing: ${oc.select:stage2_gradient_checkpointing,false}
 train:
   max_epochs: ${stage2_max_epochs}
+
+# Only the native nuScenes profile reads this setting. Bench2Drive decodes with eager attention.
+nuscenes:
+  inference_attn_impl: sdpa

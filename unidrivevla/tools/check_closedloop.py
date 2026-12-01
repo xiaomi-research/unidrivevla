@@ -33,11 +33,11 @@ from unidrivevla.adapters.unidrivevla import Profile
 from unidrivevla.closedloop.hugsim import (HUGSIMInputAdapter, HUGSIM_TO_EGO, hugsim_to_canonical_plan,
                                            load_calibration, trajectory_to_hugsim)
 from unidrivevla.closedloop.neuro_ncap import (CAMERA_ORDER, CAMERA_VIEWS, MAX_IMAGE_BYTES, canonical_input,
-                                               decode_image_tensor)
+                                               decode_image_tensor, auxiliary_to_ncap)
 from unidrivevla.closedloop.runtime import PolicyRuntime
 from unidrivevla.closedloop import hugsim_client
 from unidrivevla.serve import _handler
-from unidrivevla.serve import load_runtime
+from unidrivevla.serve import load_runtime, serve
 from unidrivevla.serve import main as serve_main
 
 
@@ -77,6 +77,23 @@ class TinyCheckpointPolicy(nn.Module):
         from unidrivevla.adapters.unidrivevla import UniDriveVLAPolicy
 
         return UniDriveVLAPolicy.initialize(self, strict=strict)
+
+
+def check_ncap_detections():
+    profile = SimpleNamespace(frame="lidar", det_classes=["car"])
+    transform = _rigid(np.pi / 2, [2., -1., 0.5])
+    row = dict(boxes_3d=torch.tensor([[1., 2., 3., 2., 4., 1., 0., 0., 0.]]),
+               labels_3d=torch.tensor([0]), scores_3d=torch.tensor([.75]), instance_ids=torch.tensor([41]))
+    aux = auxiliary_to_ncap(row, profile, transform)
+    np.testing.assert_allclose(aux["objects_in_bev"], [[0, 0, 4, 2, np.pi/2]], atol=1e-6)
+    assert aux["object_ids"] == [41] and aux["object_classes"] == ["car"] and aux["future_trajs"] is None
+    row["trajs_3d"] = torch.tensor([[[[2., 2.], [2., 3.]]]])
+    aux = auxiliary_to_ncap(row, profile, transform)
+    np.testing.assert_allclose(aux["future_trajs"], [[[[0, 1], [-1, 1]]]], atol=1e-6)
+    assert auxiliary_to_ncap(None, profile, transform) == {}
+    assert auxiliary_to_ncap({"boxes_3d": torch.empty(0, 9)}, profile, transform) == {}
+    with np.testing.assert_raises(ValueError):
+        auxiliary_to_ncap({**row, "scores_3d": torch.tensor([float("nan")])}, profile, transform)
 
 
 def _rigid(yaw, translation):
@@ -207,8 +224,15 @@ def _check_neuro_ncap(profile):
         client.request("POST", "/infer", json.dumps(request), {"Content-Type": "application/json"})
         response = client.getresponse()
         result = json.loads(response.read())
-        assert response.status == 200 and np.allclose(result["trajectory"][0], [1.0, 0.0])
+        assert response.status == 200 and np.shape(result["trajectory"]) == (6, 2)
+        assert np.allclose(result["trajectory"][0], [1.0, 0.0])
         assert result["aux_outputs"] == {}
+        resets = policy.head.reset_count
+        with patch.object(runtime, "predict", return_value=np.zeros((8, 2))):
+            client.request("POST", "/infer", json.dumps(request), {"Content-Type": "application/json"})
+            response = client.getresponse()
+            assert response.status == 500 and "trajectory" not in json.loads(response.read())
+        assert policy.head.reset_count == resets + 1
         client.request("POST", "/reset", "{}", {"Content-Type": "application/json"})
         response = client.getresponse()
         assert response.status == 200 and json.loads(response.read()) is True
@@ -217,6 +241,14 @@ def _check_neuro_ncap(profile):
         api.shutdown()
         api.server_close()
         thread.join(timeout=2)
+    with patch("unidrivevla.serve.HTTPServer", side_effect=AssertionError("invalid profile opened an HTTP server")):
+        for invalid in (replace(profile, horizon=8), replace(profile, pose_interval=0.25)):
+            try:
+                serve(SimpleNamespace(profile=invalid))
+            except ValueError as exc:
+                assert "6 waypoints at 0.5 s" in str(exc)
+            else:
+                raise AssertionError("invalid NeuroNCAP trajectory sampling was accepted")
     print("OK: NeuroNCAP calibration, tensor bounds, history, reset, and canonical output")
 
 
@@ -338,8 +370,14 @@ def _check_hugsim(profile):
                 os.mkfifo(obs_pipe)
                 os.mkfifo(plan_pipe)
                 reader = hugsim_client.PickleFIFOReader(obs_pipe, timeout=1)
-                writer = threading.Thread(target=lambda: _write_once(obs_pipe, pickle.dumps("Done", protocol=4)))
+                # More than a pipe buffer ensures the real image pickle is delivered in fragments.
+                pixels = np.arange(512 * 512, dtype=np.int32).reshape(512, 512)
+                payload = pickle.dumps(({"rgb": pixels}, {"timestamp": 1.0}), protocol=4) + pickle.dumps("Done", protocol=4)
+                writer = threading.Thread(target=lambda: _write_once(obs_pipe, payload))
                 writer.start()
+                obs, info = reader.read()
+                np.testing.assert_array_equal(obs["rgb"], pixels)
+                assert info == {"timestamp": 1.0}
                 assert reader.read() == "Done"
                 reader.close()
                 writer.join(timeout=1)
@@ -451,6 +489,7 @@ def _check_checkpoint_frame_compatibility(profile):
     from dataclasses import asdict
     from unidrivevla.adapters.multidomain import MultiProfilePolicy
     from unidrivevla.adapters.unidrivevla import Profile
+    from unidrivevla.models.unidrivevla.dense_heads.qwenvl3_vla_planning_head import QwenVL3APlanningHead
 
     package = Path(__file__).resolve().parents[1]
     profile_dir = package / "config" / "profile"
@@ -523,6 +562,12 @@ def _check_checkpoint_frame_compatibility(profile):
                 patch("unidrivevla.serve.instantiate", side_effect=tiny_instantiate):
             positional_vlm_runtime = load_runtime("nuscenes", str(metadata_checkpoint), "cpu", False, str(model_dir))
             assert positional_vlm_runtime.profile.frame == "lidar"
+        for loaded in (runtime, native_runtime, positional_vlm_runtime):
+            prompts = loaded.profile.command_prompts
+            head = SimpleNamespace(official_command_text=loaded.profile.official_command_text,
+                                   command_prompts=prompts, num_commands=len(prompts))
+            for row, expected in zip(torch.eye(len(prompts)), prompts):
+                assert QwenVL3APlanningHead._nav_command_texts(head, row.unsqueeze(0), 1) == [expected]
         with patch.dict(os.environ, {"VLM_PRETRAINED_PATH": str(model_dir)}), \
                 patch("unidrivevla.serve.instantiate", side_effect=AssertionError("mismatched frame must fail early")):
             try:
@@ -573,15 +618,18 @@ def _check_checkpoint_frame_compatibility(profile):
             assert _recursive_ is False
             value = OmegaConf.to_container(agent_cfg, resolve=True)
             multi_calls.append(value)
-            selected = Profile.from_config(value["profiles"]["b2d"])
+            selected = Profile.from_config(value["profiles"][next(iter(value["checkpoint_frame"]))])
             policy = TinyPolicy(selected)
             policy.initialize = lambda strict=False: None
             return policy
 
         with patch("unidrivevla.serve.instantiate", side_effect=capture_multi):
             multi_runtime = load_runtime("b2d", str(multi_checkpoint), "cpu", None, None, "ego")
+            multi_nusc = load_runtime("nuscenes", str(multi_checkpoint), "cpu", None, None, "lidar")
         assert multi_runtime.profile.name == "b2d"
-        assert multi_calls[-1]["checkpoint_frame"] == {"b2d": "ego"}
+        assert multi_calls[0]["checkpoint_frame"] == {"b2d": "ego"}
+        assert not multi_nusc.profile.official_command_text
+        assert multi_calls[1]["profiles"]["b2d"]["official_command_text"]
 
         profile_objects = {name: Profile.from_config(value) for name, value in profiles.items()}
 
@@ -695,8 +743,9 @@ def _check_lead_checkpoint_provenance():
     from unidrivevla.adapters.multidomain import MultiProfilePolicy
 
     profile_dir = Path(__file__).resolve().parents[1] / "config/profile"
-    profile = Profile.from_config(OmegaConf.load(profile_dir / "lead.yaml"))
-    profile = replace(profile, delta_mean=[0.2, -0.1], delta_std=[1.5, 2.0])
+    lead_cfg = OmegaConf.load(profile_dir / "lead.yaml")
+    lead_cfg.delta_mean, lead_cfg.delta_std = [0.2, -0.1], [1.5, 2.0]
+    profile = Profile.from_config(lead_cfg)
     with tempfile.TemporaryDirectory(prefix="unidrivevla-lead-checkpoint-") as directory:
         root = Path(directory)
         config = {"_target_": "unidrivevla.adapters.unidrivevla.UniDriveVLAPolicy", "profile": asdict(profile),
@@ -744,7 +793,7 @@ def _check_lead_checkpoint_provenance():
                     assert all(torch.equal(owner.state_dict()[name], tensor) for name, tensor in state.items())
                 else:
                     assert runtime.policy.weight.item() == 3.0
-            for key, bad in (("horizon", 6), ("pose_interval", 0.5), ("frame", "lidar"),
+            for key, bad in (("horizon", 6), ("pose_interval", 0.5), ("frame", "ego"),
                              ("status_layout", ["speed"]), ("cameras", ["front"])):
                 saved = dict(config, profile={**config["profile"], key: bad})
                 torch.save({"state_dict": {}, "agent_config": saved}, checkpoint)
@@ -761,7 +810,7 @@ def _check_lead_checkpoint_provenance():
                 try:
                     load_runtime("lead", checkpoint, "cpu", checkpoint_frame=frame)
                 except ValueError as exc:
-                    assert "agent_config" in str(exc) or "ego frame" in str(exc)
+                    assert "agent_config" in str(exc) or "PR10 LEAD checkpoints" in str(exc)
                 else:
                     raise AssertionError("LEAD weights without profile provenance accepted")
     print("OK: LEAD single/multi checkpoint load and preallocation rejection of legacy or incompatible profiles")
@@ -780,4 +829,5 @@ def main():
 
 
 if __name__ == "__main__":
+    check_ncap_detections()
     main()

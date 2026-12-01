@@ -348,15 +348,22 @@ class AgentInputs(Dataset):
         return self.builder.compute_features(self.loader.get_agent_input_from_token(token)), {}, token
 
 
-def scene_loader(cfg, scene_filter):
+def scene_loader(cfg, scene_filter, *, with_sensors=True):
     from navsim.common.dataloader import SceneLoader
+    from navsim.common.dataclasses import SensorConfig
 
+    parameters = inspect.signature(SceneLoader).parameters
+    sensor_paths = ("original_sensor_path", "synthetic_sensor_path") if "original_sensor_path" in parameters else (
+        "sensor_blobs_path",)
     kwargs = {}
-    if "synthetic_scenes_path" in inspect.signature(SceneLoader).parameters:  # NAVSIM 2.0; read for two-stage splits
+    for key in sensor_paths:
+        path = OmegaConf.select(cfg, key) if with_sensors else None
+        kwargs[key] = Path(path) if path else None
+    if "synthetic_scenes_path" in parameters:
         path = OmegaConf.select(cfg, "synthetic_scenes_path")
         kwargs["synthetic_scenes_path"] = Path(path) if path else None
-    return SceneLoader(data_path=Path(cfg.navsim_log_path), sensor_blobs_path=Path(cfg.sensor_blobs_path),
-                       scene_filter=scene_filter, sensor_config=sensor_config(), **kwargs)
+    sensors = sensor_config() if with_sensors else SensorConfig.build_no_sensors()
+    return SceneLoader(data_path=Path(cfg.navsim_log_path), scene_filter=scene_filter, sensor_config=sensors, **kwargs)
 
 
 @register("navsim")

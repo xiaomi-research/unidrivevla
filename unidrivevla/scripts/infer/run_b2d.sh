@@ -34,5 +34,6 @@ if [[ -e "$SAVE_PATH" || -e "$RECORD_PATH" || -e "$CHECKPOINT_ENDPOINT" ]]; then
     exit 2
 fi
 mkdir -p "$SAVE_PATH" "$RECORD_PATH"
-exec bash "$EVALUATOR" "$PORT" "$TM_PORT" "$IS_BENCH2DRIVE" "$ROUTES" "$TEAM_AGENT" \
+bash "$EVALUATOR" "$PORT" "$TM_PORT" "$IS_BENCH2DRIVE" "$ROUTES" "$TEAM_AGENT" \
     "$CHECKPOINT" "$CHECKPOINT_ENDPOINT" "$SAVE_PATH" "$PLANNER_TYPE" "$GPU_RANK"
+python -m unidrivevla.closedloop.bench2drive "$CHECKPOINT_ENDPOINT" "$ROUTES"

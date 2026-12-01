@@ -208,6 +208,7 @@ def policy(checkpoint=None, initial_profile=None, with_motion=False, checkpoint_
 
 
 def main():
+    assert MultiProfilePolicy._tokens_for_profile([None, "source=nuscenes::abc"], "nuscenes") == [None, "abc"]
     from omegaconf import OmegaConf
 
     baseline_cfg = composed_config(stage="stage1")
@@ -221,6 +222,7 @@ def main():
     assert release_cfg.agent.head_overrides.navsim.coc_language_prompt is False
     assert release_cfg.agent.head_overrides.b2d.canbus_sft_prompt is False
     assert release_cfg.agent.head_overrides.navsim.canbus_sft_prompt is False
+    assert release_cfg.agent.head_overrides.b2d.vae_path is None
     assert release_cfg.agent.visual_wasp.type == "wasp"
     assert release_cfg.agent.llm_wasp.type == "wasp"
     assert release_cfg.profiles.nuscenes.prefix_max_len == 3840
@@ -253,6 +255,13 @@ def main():
     assert effective_heads["nuscenes"]["prefix_max_len"] == 3840
     assert effective_heads["nuscenes"]["official_attention_mask"] is False
     assert effective_heads["nuscenes"]["official_command_text"] is False
+    assert effective_heads["nuscenes"]["perception_first_token_boundary"] is False
+    assert effective_heads["nuscenes"]["compile_feature_fusion"] is True
+    assert effective_heads["nuscenes"]["inference_attn_impl"] == "eager"
+    assert effective_heads["b2d"]["compile_feature_fusion"] is False
+    assert effective_heads["navsim"]["inference_attn_impl"] == "sdpa"
+    assert effective_heads["navsim"]["occworld_vae_path"] == (release_cfg.agent.head_overrides.navsim.vae_path or "")
+    assert effective_heads["b2d"]["occworld_vae_path"] == ""
     assert effective_heads["nuscenes"]["coc_language_prompt"] is True
     for name in ("b2d", "navsim"):
         assert effective_heads[name]["coc_language_prompt"] is False

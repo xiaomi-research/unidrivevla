@@ -26,8 +26,11 @@ file of the base dataset; this calls generate_infos on the given clips (DATA/v1/
 
 import argparse
 import os
+from pathlib import Path
+import pickle
 import runpy
 import sys
+from tempfile import TemporaryDirectory
 import types
 
 VENDOR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data_converter")
@@ -85,6 +88,32 @@ def b2d(args) -> None:
     converter.generate_map(args.map_root)
 
 
+def navsim2_metadata(source: Path, output: Path) -> None:
+    """Copy trusted synthetic scene pickles with the pinned v2.0 metadata spelling."""
+    files = sorted(source.glob("*.pkl"))
+    if not files:
+        raise FileNotFoundError(f"no synthetic scene pickles in {source}")
+    if output.exists():
+        raise FileExistsError(f"refusing to reuse NAVSIM metadata output {output}")
+    output.parent.mkdir(parents=True, exist_ok=True)
+    old, new = "corresponding_orignal_scene", "corresponding_original_scene"
+    with TemporaryDirectory(prefix="navsim2-metadata-", dir=output.parent) as temp:
+        staged = Path(temp) / "scenes"
+        staged.mkdir()
+        for path in files:
+            with path.open("rb") as stream:
+                scene = pickle.load(stream)
+            meta = scene["scene_metadata"]
+            if new in meta:
+                value = meta.pop(new)
+                if old in meta and meta[old] != value:
+                    raise ValueError(f"conflicting original-scene metadata in {path}")
+                meta[old] = value
+            with (staged / path.name).open("xb") as stream:
+                pickle.dump(scene, stream, protocol=pickle.HIGHEST_PROTOCOL)
+        staged.rename(output)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     sub = parser.add_subparsers(dest="source", required=True)
@@ -100,12 +129,19 @@ def main() -> None:
     bench.add_argument("--train", nargs="+", required=True)
     bench.add_argument("--val", nargs="+", required=True)
     bench.add_argument("--workers", type=int, default=4)
+    nav = sub.add_parser("navsim2-metadata", help="copy trusted synthetic scenes for the pinned NAVSIM v2.0 devkit")
+    nav.add_argument("--data-root", type=Path, required=True)
+    nav.add_argument("--out-dir", type=Path, required=True)
     args, rest = parser.parse_known_args()
     rest = [r for r in rest if r != "--"]
     if args.source == "nuscenes":
         nuscenes(args, rest)
     elif args.source == "vad":
         vad(args, rest)
+    elif args.source == "navsim2-metadata":
+        if rest:
+            parser.error("unexpected navsim2-metadata arguments: " + " ".join(rest))
+        navsim2_metadata(args.data_root, args.out_dir)
     else:
         b2d(args)
 

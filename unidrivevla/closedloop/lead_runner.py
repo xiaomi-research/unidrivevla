@@ -1,11 +1,12 @@
 """Safe launcher helpers for the evaluator selected by LEAD main at the pinned revision."""
 
-import json
 import os
 from pathlib import Path
 import subprocess
 import sys
 import xml.etree.ElementTree as ET
+
+from unidrivevla.closedloop.leaderboard_result import validate_leaderboard_result
 
 LEAD_MAIN_SHA = "3764f79698922896638638df8062f2e064034610"
 
@@ -36,6 +37,14 @@ def _verify_lead_checkout(root, variant, runner=subprocess.run):
     if any(line[:1] in {"+", "-", "U"} or line.rstrip().endswith("-dirty")
            for line in submodules.stdout.splitlines() if line):
         raise RuntimeError("LEAD evaluator submodule checkout differs from the pinned main commit")
+    submodule_dirty = runner(
+        ["git", "-C", str(Path(root) / submodule_path), "status", "--porcelain"],
+        capture_output=True, text=True, check=False,
+    )
+    if submodule_dirty.returncode != 0:
+        raise RuntimeError(f"could not verify LEAD evaluator submodule working tree at {submodule_path}")
+    if submodule_dirty.stdout.strip():
+        raise RuntimeError(f"refusing modified or untracked files inside LEAD evaluator submodule {submodule_path}")
     return sha
 
 
@@ -70,7 +79,7 @@ def build_invocation(*, lead_root, carla_root, routes, agent_config, output_dir,
         raise FileNotFoundError(f"official LEAD evaluator is missing: {evaluator}")
     if not scenario_root.is_dir() or not (carla_root / "PythonAPI").is_dir():
         raise FileNotFoundError("LEAD scenario_runner or CARLA PythonAPI directory is missing")
-    agent = code_root / "unidrivevla" / "closedloop" / "lead.py"
+    agent = code_root / "unidrivevla" / "scripts" / "infer" / "unidrivevla_lead_agent.py"
     if not agent.is_file():
         raise FileNotFoundError(f"UniDriveVLA LEAD adapter is missing: {agent}")
 
@@ -127,12 +136,9 @@ def run_evaluation(*, runner=subprocess.run, **kwargs):
     if result.returncode != 0:
         return result.returncode
     try:
-        with result_path.open(encoding="utf-8") as stream:
-            score = json.load(stream)
-    except (OSError, json.JSONDecodeError) as exc:
-        raise RuntimeError(f"official LEAD evaluator returned 0 without valid score JSON at {result_path}") from exc
-    if not isinstance(score, dict) or not score:
-        raise RuntimeError(f"official LEAD evaluator wrote an empty or non-object score at {result_path}")
+        validate_leaderboard_result(result_path, kwargs["routes"], kwargs.get("repetitions", 1))
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        raise RuntimeError(f"official LEAD evaluator returned 0 without valid score JSON at {result_path}: {exc}") from exc
     return 0
 
 

@@ -26,6 +26,7 @@ from safetensors.torch import load_file
 from transformers.models.qwen3_vl import Qwen3VLForConditionalGeneration, Qwen3VLTextModel
 from transformers.models.qwen3_vl import modeling_qwen3_vl
 from transformers.models.auto import CONFIG_MAPPING
+from transformers.cache_utils import Cache
 
 def _pr10_rmsnorm(self, hidden_states):
     # PR10 multiplies the fp32 norm by the weight, then casts. Stock transformers casts first.
@@ -327,9 +328,34 @@ class Qwen3VLWithExpertModel(nn.Module):
         self.qwen3_vl = Qwen3VLForConditionalGeneration(config=vlm_config_hf)
         self.pretrained_path = pretrained_path
 
-        safetensor_files = sorted(
-            glob.glob(os.path.join(pretrained_path, "*.safetensors"))
-        )
+        index_path = os.path.join(pretrained_path, "model.safetensors.index.json")
+        if os.path.isfile(index_path):
+            import json
+            with open(index_path, encoding="utf-8") as stream:
+                index_data = json.load(stream)
+            weight_map = index_data.get("weight_map") if isinstance(index_data, dict) else None
+            if not isinstance(weight_map, dict) or not weight_map:
+                raise ValueError(f"Invalid safetensors index at {index_path}: missing weight_map")
+            required_shards = sorted({str(name) for name in weight_map.values()})
+            missing_shards = [name for name in required_shards if not os.path.isfile(os.path.join(pretrained_path, name))]
+            if missing_shards:
+                raise FileNotFoundError(
+                    f"Missing {len(missing_shards)} safetensors shard(s) referenced by {index_path}: {missing_shards[:5]}"
+                )
+            safetensor_files = [os.path.join(pretrained_path, name) for name in required_shards]
+        else:
+            safetensor_files = sorted(
+                glob.glob(os.path.join(pretrained_path, "*.safetensors"))
+            )
+            has_hf_markers = (
+                os.path.isfile(os.path.join(pretrained_path, "config.json"))
+                or bool(glob.glob(os.path.join(pretrained_path, "*.bin")))
+            )
+            if not safetensor_files and has_hf_markers:
+                raise FileNotFoundError(
+                    f"No *.safetensors weights found in {pretrained_path!r}; Qwen3-VL initialization requires "
+                    f"complete safetensors weights (not .bin-only or config-only directories)"
+                )
 
         state_dict = {}
 
@@ -368,7 +394,21 @@ class Qwen3VLWithExpertModel(nn.Module):
 
                 state_dict[new_key] = v
 
-        self.qwen3_vl.load_state_dict(state_dict, strict=False)
+        if safetensor_files:
+            incompatible = self.qwen3_vl.load_state_dict(state_dict, strict=False)
+            allowed_missing = set()
+            if getattr(self.qwen3_vl.config, "tie_word_embeddings", False):
+                allowed_missing.add("lm_head.weight")
+            bad_missing = sorted(set(incompatible.missing_keys) - allowed_missing)
+            if bad_missing:
+                raise RuntimeError(
+                    f"Incomplete Qwen3-VL pretrained weights in {pretrained_path!r}: "
+                    f"missing {len(bad_missing)} parameter(s), e.g. {bad_missing[:8]}"
+                )
+            if "lm_head.weight" in incompatible.missing_keys and hasattr(self.qwen3_vl, "tie_weights"):
+                self.qwen3_vl.tie_weights()
+        else:
+            self.qwen3_vl.load_state_dict(state_dict, strict=False)
 
         perception_expert_config_hf = CONFIG_MAPPING["qwen3_vl_text"]()
         perception_expert_config_hf.hidden_size = perception_expert_config.hidden_size
@@ -679,7 +719,7 @@ class Qwen3VLWithExpertModel(nn.Module):
         self,
         attention_mask: torch.Tensor | None = None,
         position_ids: torch.LongTensor | None = None,
-        past_key_values: list[torch.FloatTensor] | pytest.Cache | None = None,
+        past_key_values: list[torch.FloatTensor] | Cache | None = None,
         inputs_embeds: list[torch.FloatTensor] | None = None,
         use_cache: bool | None = None,
         return_middle_layers: Optional[list[int]] = None,
@@ -739,10 +779,10 @@ class Qwen3VLWithExpertModel(nn.Module):
                 past_key_values=past_key_values,
                 use_cache=use_cache,
             )
+            prefix_past_key_values = suffix_output.past_key_values
             suffix_output = suffix_output.last_hidden_state
             prefix_output = None
             middle_output = None
-            prefix_past_key_values = None
 
         else:
             models = [_unwrap_lm(self.qwen3_vl.language_model), self.qwen3_perception_expert, self.qwen3_action_expert]

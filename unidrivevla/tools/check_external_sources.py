@@ -19,7 +19,7 @@ from unidrivevla.data.external import ExternalCacheDataset, ExternalCacheWriter 
 from unidrivevla.data.lead import (HORIZON, LEAD_CAMERA_VIEWS, TARGET_INTERVAL_TICKS,
                                    TARGET_INTERVAL_US, exact_label_origin, lead_inference_features,
                                    lead_sample)  # noqa: E402
-from unidrivevla.data.physicalai import CAMERA_FEATURES, ftheta_remap, physicalai_sample, physicalai_loader, rectify_ftheta  # noqa: E402
+from unidrivevla.data.physicalai import CAMERA_FEATURES, convert_dataset_interface, ftheta_remap, physicalai_sample, physicalai_loader, rectify_ftheta  # noqa: E402
 
 
 class FThetaFixture:
@@ -250,6 +250,11 @@ def check_cache_and_adapter(source, rows):
 
 
 def main():
+    with tempfile.TemporaryDirectory() as temp:
+        cameras = SimpleNamespace(**{name: name for _, name, _, _ in CAMERA_FEATURES})
+        interface = SimpleNamespace(features=SimpleNamespace(CAMERA=cameras))
+        assert convert_dataset_interface(interface, [], temp, "train") == {"written": 0, "skipped": 0}
+        assert json.loads((Path(temp) / "splits/train/metadata.json").read_text())["samples"] == 0
     pai = check_pai_mapping()
     lead = check_lead_mapping()
     check_cache_and_adapter("physicalai", pai)

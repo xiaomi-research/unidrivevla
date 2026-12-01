@@ -385,12 +385,25 @@ def main():
             raise AssertionError("CoC training silently accepted malformed annotation JSON")
 
         missing_label_head, _ = make_head(path=path, table={"abc": {"cot": "only one label"}})
+        assert missing_label_head._training_coc_targets(["abc", "missing"], 2) == ["only one label", ""]
+        matched_head, _ = make_head(path=path)
+        matched_head.train_vlm = False
         try:
-            missing_label_head._training_coc_targets(["abc", "missing"], 2)
+            matched_head.forward_train(img=images)
+        except ValueError as exc:
+            assert "gt_ego_fut_trajs is required" in str(exc)
+        assert matched_head._coc_frozen_notice_logged
+        missing_batch = matched_head._build_driving_batch(
+            images, commands, hist_traj=history, sample_tokens=["abc", "missing"], include_coc_targets=True,
+        )
+        for key in ("tokenized_prompt", "tokenized_prompt_mask", "coc_labels", "coc_answer_mask"):
+            assert torch.equal(getattr(missing_batch, key), getattr(mixed_batch, key)), key
+        try:
+            missing_label_head._training_coc_targets(["abc", None], 2)
         except RuntimeError as exc:
             assert "batch row 1" in str(exc)
         else:
-            raise AssertionError("CoC training silently accepted a missing sample label")
+            raise AssertionError("CoC training silently accepted a missing sample token")
 
         class ForbiddenTable:
             def get(self, *_args, **_kwargs):

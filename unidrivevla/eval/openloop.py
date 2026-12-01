@@ -63,13 +63,16 @@ class OpenLoopEvaluator:
 
         sequence_eval = callable(getattr(dataset_of(dataset), "sequences", None))
         return make_loader(dataset, params, False, ctx.rank, ctx.world_size,
-                           sequence_eval=sequence_eval, pad_eval=pad_eval and sequence_eval)
+                           sequence_eval=sequence_eval, pad_eval=pad_eval)
 
     def during_training(self, trainer, ckpt: Path, tag: str) -> None:
         """Called on every rank with the model holding the weights to score."""
         from unidrivevla.adapters import predict
 
-        predictions = predict(trainer.model, self.eval_loader(trainer), trainer.ctx)
+        select_policy = getattr(trainer.agent, "policy_for_source", None)
+        policy = select_policy(self.source) if callable(select_policy) else trainer.agent
+        sampling = policy.trajectory_sampling
+        predictions = predict(trainer.model, self.eval_loader(trainer), trainer.ctx, steps=sampling.num_poses)
         if not trainer.ctx.is_main:
             return
         out_dir = None
@@ -77,9 +80,6 @@ class OpenLoopEvaluator:
             out_dir = fresh_eval_dir(self.root, tag)
             if self.segmentation_path is not None and self.segmentation is None:
                 self.segmentation = load_nuscenes_segmentation(str(self.segmentation_path))
-            select_policy = getattr(trainer.agent, "policy_for_source", None)
-            policy = select_policy(self.source) if callable(select_policy) else trainer.agent
-            sampling = policy.trajectory_sampling
             horizon_s = float(sampling.num_poses * sampling.interval_length)
             if self.source in ("nuscenes", "b2d") and horizon_s < 3.0:
                 raise ValueError(f"planning metrics need a 3 s horizon, the model predicts {horizon_s} s")
@@ -88,7 +88,7 @@ class OpenLoopEvaluator:
             if self.source == "nuscenes" and self.segmentation is None:
                 metrics["nuscenes/loose_status"] = "no planning segmentation PKL found; main loose metric unavailable"
             with open(out_dir / f"{self.source}_metrics.json", "x", encoding="utf-8") as stream:
-                json.dump(metrics, stream, indent=2)
+                json.dump(metrics, stream, indent=2, allow_nan=False)
             self.results.append((tag, metrics))
         except Exception as exc:
             message = f"{type(exc).__name__}: {exc}"

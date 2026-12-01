@@ -6,6 +6,7 @@ and returns its ego-frame poses.
 """
 
 import inspect
+import os
 from typing import Any, Optional
 
 import torch
@@ -14,27 +15,29 @@ from nuplan.planning.simulation.trajectory.trajectory_sampling import Trajectory
 from navsim.agents.abstract_agent import AbstractAgent
 from navsim.common.dataclasses import AgentInput, Trajectory
 
-from unidrivevla.adapters import initialize_for_inference
+from unidrivevla.adapters import checked_trajectories, initialize_for_inference
 from unidrivevla.data.navsim import SampleFeatureBuilder, SampleTargetBuilder, sensor_config
-from unidrivevla.data.registry import POSE_INTERVAL_S
+from unidrivevla.data.registry import POSE_INTERVAL_S, horizon
 
 AGENT_TAKES_SAMPLING = "trajectory_sampling" in inspect.signature(AbstractAgent.__init__).parameters  # NAVSIM 2.0
 
 
 class UniDriveVLANavsimAgent(AbstractAgent):
-    def __init__(self, policy: Optional[Any] = None, cache_mode: bool = False):
+    def __init__(self, policy: Optional[Any] = None, cache_mode: bool = False, seed: Optional[int] = None):
         if not cache_mode and policy is None:
             raise ValueError("a policy is required unless cache_mode=True")
         policy = None if cache_mode else policy
         if policy is not None and callable(getattr(policy, "policy_for_source", None)):
             policy = policy.policy_for_source("navsim")
-        poses = policy.trajectory_sampling.num_poses if policy is not None else 8
+        poses = horizon(policy) if policy is not None else 8
         sampling = TrajectorySampling(num_poses=poses, interval_length=POSE_INTERVAL_S)
         if AGENT_TAKES_SAMPLING:
             super().__init__(sampling)
         else:
             super().__init__()
         self.policy, self._sampling = policy, sampling
+        env_seed = os.environ.get("UNIDRIVE_EVAL_SEED")
+        self._seed = int(seed) if seed is not None else (int(env_seed) if env_seed not in (None, "") else None)
         self._features = SampleFeatureBuilder()
         self._transform = self.policy.worker_transform() if self.policy is not None else None
         self._device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -47,6 +50,10 @@ class UniDriveVLANavsimAgent(AbstractAgent):
             return
         initialize_for_inference(self.policy)
         self.policy.to(self._device).eval()
+        if self._seed is not None:
+            torch.manual_seed(self._seed)
+            if torch.cuda.is_available():
+                torch.cuda.manual_seed_all(self._seed)
 
     def get_sensor_config(self):
         return sensor_config()
@@ -61,5 +68,5 @@ class UniDriveVLANavsimAgent(AbstractAgent):
     def compute_trajectory(self, agent_input: AgentInput) -> Trajectory:
         features, _ = self._transform(self._features.compute_features(agent_input), {})
         batch = {k: v.unsqueeze(0).to(self._device) if torch.is_tensor(v) else [v] for k, v in features.items()}
-        poses = self.policy(batch)["pred_traj"][0].float().cpu().numpy()
+        poses = checked_trajectories(self.policy(batch), 1, self._sampling.num_poses)[0]
         return Trajectory(poses, self._sampling)

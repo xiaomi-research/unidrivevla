@@ -1,5 +1,7 @@
 # nuScenes main checkpoint frame: raw LiDAR axes, with the LiDAR origin preserved.
 name: nuscenes
+compile_feature_fusion: true   # main compiles the BF16 multi-scale camera fusion in both stages
+inference_attn_impl: eager     # main Stage 1 head default
 ddp_reduce_dtype: bf16         # main's adam_zero1_bf16.json communication_data_type
 train_precision: bf16
 ddp_cast_frozen_parameters: true  # match main's floating-parameter cast; buffers retain their loaded dtype
