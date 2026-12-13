@@ -93,7 +93,7 @@ def check_fast_export_and_hardlink_copy():
     assert not _is_sharded_model(model)
 
     full = export_model_state(model, save_frozen_params=True)
-    assert set(full.keys()) == {"trainable.weight", "trainable.bias", "frozen.weight", "frozen.bias", "buf"}
+    assert set(full.keys()) == {"trainable.weight", "trainable.bias", "frozen.weight", "frozen.bias", "tied_frozen", "buf"}
 
     unfrozen = export_model_state(model, save_frozen_params=False)
     assert set(unfrozen.keys()) == {"trainable.weight", "trainable.bias", "buf"}
@@ -190,7 +190,7 @@ def check_camera_inputs_parity_and_delta_cache():
     rng = np.random.default_rng(42)
     img0 = rng.integers(0, 256, size=(64, 96, 3), dtype=np.uint8)
     img1 = rng.integers(0, 256, size=(64, 96, 3), dtype=np.uint8)
-    profile = Profile(name="test", cameras=("front", "back"), image_hw=(32, 48))
+    profile = SimpleNamespace(name="test", cameras=("front", "back"), image_hw=(32, 48), train_resize=None)
     eye3 = np.eye(3, dtype=np.float64)
     eye4 = np.eye(4, dtype=np.float64)
     features = {

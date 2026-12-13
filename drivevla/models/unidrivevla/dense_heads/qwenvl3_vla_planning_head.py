@@ -127,6 +127,26 @@ def get_qwen_config(variant: str) -> QwenConfig:
     else:
         raise ValueError(f"Unknown variant: {variant}")
 
+def _delta_stats_for(head, device: torch.device, dtype: torch.dtype):
+    """Cached (delta_mean, delta_std) tensors per (device, dtype); works even on mixins/fixtures."""
+    cache = getattr(head, "_delta_stats_cache", None)
+    if cache is None:
+        cache = {}
+        head._delta_stats_cache = cache
+    mean_key = tuple(float(v) for v in head.delta_mean)
+    std_key = tuple(float(v) for v in head.delta_std)
+    key = (device, dtype, mean_key, std_key)
+    cached = cache.get(key)
+    if cached is None:
+        mu = torch.tensor(head.delta_mean, device=device, dtype=dtype)
+        std = torch.tensor(head.delta_std, device=device, dtype=dtype)
+        cached = (mu, std)
+        if len(cache) >= 16:
+            cache.clear()
+        cache[key] = cached
+    return cached
+
+
 @HEADS.register_module()
 class QwenVL3APlanningHead(LeadPlanningMixin, nn.Module):
     def __init__(
@@ -853,30 +873,12 @@ class QwenVL3APlanningHead(LeadPlanningMixin, nn.Module):
         t = t * 0.999 + 0.001
         return t.to(dtype=torch.float32, device=device)
 
-    def _delta_stats(self, device: torch.device, dtype: torch.dtype):
-        cache = getattr(self, "_delta_stats_cache", None)
-        if cache is None:
-            cache = {}
-            self._delta_stats_cache = cache
-        mean_key = tuple(float(v) for v in self.delta_mean)
-        std_key = tuple(float(v) for v in self.delta_std)
-        key = (device, dtype, mean_key, std_key)
-        cached = cache.get(key)
-        if cached is None:
-            mu = torch.tensor(self.delta_mean, device=device, dtype=dtype)
-            std = torch.tensor(self.delta_std, device=device, dtype=dtype)
-            cached = (mu, std)
-            if len(cache) >= 16:
-                cache.clear()
-            cache[key] = cached
-        return cached
-
     def norm_delta(self, delta_meter: torch.Tensor) -> torch.Tensor:
-        mu, std = self._delta_stats(delta_meter.device, delta_meter.dtype)
+        mu, std = _delta_stats_for(self, delta_meter.device, delta_meter.dtype)
         return (delta_meter - mu) / (std + 1e-6)
 
     def denorm_delta(self, delta_norm: torch.Tensor) -> torch.Tensor:
-        mu, std = self._delta_stats(delta_norm.device, delta_norm.dtype)
+        mu, std = _delta_stats_for(self, delta_norm.device, delta_norm.dtype)
         return delta_norm * (std + 1e-6) + mu
 
     def embed_perception(

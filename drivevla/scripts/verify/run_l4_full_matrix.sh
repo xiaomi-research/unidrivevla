@@ -121,6 +121,7 @@ run_navsim_train_bench() {
   T0=$(date +%s.%N)
   $PY -m drivevla train --navsim-tree 2.0 \
     data=navsim agent=unidrivevla stage=stage1 \
+    train_test_split=mini \
     agent.train_vlm=false \
     agent.vlm_path="$VLM_PRETRAINED_PATH" \
     agent.attn_implementation=sdpa \
@@ -218,25 +219,30 @@ phase_bench() {
   run_navsim_train_bench "before_offload" \
     train.offload_saved_tensors=true train.max_steps=3 train.save_every_n_steps=3 dataloader.params.num_workers=0
   bench_infer_export_copy "before_$BEFORE_COMMIT" "$EXP_ROOT/bench_before_offload/last.safetensors"
+  rm -rf "$EXP_ROOT/bench_before_offload"
 
   echo "=== [B3] Controlled AFTER ($AFTER_COMMIT) Same-Flags Benchmark ==="
   git checkout -q quirk-fix
   run_navsim_train_bench "after_offload_sameflags" \
     train.offload_saved_tensors=true train.max_steps=3 train.save_every_n_steps=3 dataloader.params.num_workers=0
   bench_infer_export_copy "after_$AFTER_COMMIT" "$EXP_ROOT/bench_after_offload_sameflags/last.safetensors"
+  rm -rf "$EXP_ROOT/bench_after_offload_sameflags"
 
   echo "=== [B4] Optimal L4 Infra Config (no CPU offload + grad_ckpt + num_workers=2 + pin_memory) ==="
   run_navsim_train_bench "after_optimal_l4" \
     train.offload_saved_tensors=false agent.gradient_checkpointing=true \
     train.max_steps=4 train.save_every_n_steps=0 \
     dataloader.params.num_workers=2 dataloader.params.pin_memory=true dataloader.params.persistent_workers=true
+  rm -rf "$EXP_ROOT/bench_after_optimal_l4/resume"
 
   echo "=== [B5] Optimal L4 + torch.compile (block-level) ==="
   run_navsim_train_bench "after_optimal_l4_compile" \
     train.offload_saved_tensors=false agent.gradient_checkpointing=true train.compile=true \
     train.max_steps=4 train.save_every_n_steps=0 \
     dataloader.params.num_workers=2 dataloader.params.pin_memory=true dataloader.params.persistent_workers=true
+  rm -rf "$EXP_ROOT/bench_after_optimal_l4_compile"
 
+  df -h /content | tail -n 1
   echo "PHASE_BENCH_DONE"
 }
 
@@ -248,7 +254,7 @@ phase_train() {
   echo "=== [T1] stage1 agent.train_vlm=true (LoRA + Vision Tower + Experts on 22.5GB L4) ==="
   rm -rf "$EXP_ROOT/l4_t1_train_vlm_true"
   $PY -m drivevla train --navsim-tree 2.0 \
-    data=navsim agent=unidrivevla stage=stage1 \
+    data=navsim agent=unidrivevla stage=stage1 train_test_split=mini \
     agent.train_vlm=true agent.gradient_checkpointing=true \
     agent.vlm_path="$VLM_PRETRAINED_PATH" agent.attn_implementation=sdpa profile.hf_attn_impl=sdpa \
     cache_path="$NAVSIM_EXP_ROOT/lmdb_navsim20" +contract.require_cache_manifest=true \
@@ -261,12 +267,13 @@ phase_train() {
   T1_RC=$?
   echo "T1_TRAIN_VLM_TRUE_RC=$T1_RC"
   grep -E "trainable params:|\[epoch |train/loss=|max_mem_gib|OutOfMemoryError" "$LOG_DIR/t1_train_vlm_true.log" | tail -n 10
+  rm -rf "$EXP_ROOT/l4_t1_train_vlm_true"
 
   # T2: FSDP2 (train.strategy=fsdp) on L4
   echo "=== [T2] FSDP2 (train.strategy=fsdp) ==="
   rm -rf "$EXP_ROOT/l4_t2_fsdp2"
   $PY -m drivevla train --navsim-tree 2.0 \
-    data=navsim agent=unidrivevla stage=stage1 \
+    data=navsim agent=unidrivevla stage=stage1 train_test_split=mini \
     agent.train_vlm=false agent.gradient_checkpointing=true \
     agent.vlm_path="$VLM_PRETRAINED_PATH" agent.attn_implementation=sdpa profile.hf_attn_impl=sdpa \
     cache_path="$NAVSIM_EXP_ROOT/lmdb_navsim20" +contract.require_cache_manifest=true \
@@ -279,11 +286,12 @@ phase_train() {
   T2_RC=$?
   echo "T2_FSDP2_RC=$T2_RC"
   grep -E "parallel=fsdp2|\[epoch |train/loss=|Resume state written" "$LOG_DIR/t2_fsdp2.log" | tail -n 10
+  rm -rf "$EXP_ROOT/l4_t2_fsdp2"
 
   # T3: Bit-exact deterministic resume (train.exact_resume=true) on GPU L4
   echo "=== [T3] Exact Deterministic Resume (4 uninterrupted vs 2+2 resumed) ==="
   rm -rf "$EXP_ROOT/l4_t3_exact_full" "$EXP_ROOT/l4_t3_exact_split"
-  EXACT_COMMON="data=navsim agent=unidrivevla stage=stage1 agent.train_vlm=false agent.gradient_checkpointing=true agent.vlm_path=$VLM_PRETRAINED_PATH agent.attn_implementation=sdpa profile.hf_attn_impl=sdpa cache_path=$NAVSIM_EXP_ROOT/lmdb_navsim20 +contract.require_cache_manifest=true seed=0 train.strategy=ddp train.precision=bf16 train.ddp_cast_frozen_parameters=true train.offload_saved_tensors=false train.global_batch=0 train.grad_accum=1 train.exact_resume=true train.skip_validation=true train.async_save=false train.log_every=1 dataloader.params.batch_size=1 dataloader.params.num_workers=0 dataloader.sequence_split=0 evaluator.name=null"
+  EXACT_COMMON="data=navsim agent=unidrivevla stage=stage1 train_test_split=mini agent.train_vlm=false agent.gradient_checkpointing=true agent.vlm_path=$VLM_PRETRAINED_PATH agent.attn_implementation=sdpa profile.hf_attn_impl=sdpa cache_path=$NAVSIM_EXP_ROOT/lmdb_navsim20 +contract.require_cache_manifest=true seed=0 train.strategy=ddp train.precision=bf16 train.ddp_cast_frozen_parameters=true train.offload_saved_tensors=false train.global_batch=0 train.grad_accum=1 train.exact_resume=true train.skip_validation=true train.async_save=false train.log_every=1 dataloader.params.batch_size=1 dataloader.params.num_workers=0 dataloader.sequence_split=0 evaluator.name=null"
   $PY -m drivevla train --navsim-tree 2.0 $EXACT_COMMON experiment_name=l4_t3_exact_full train.max_steps=4 train.save_every_n_steps=0 > "$LOG_DIR/t3_exact_full.log" 2>&1
   T3A_RC=$?
   $PY -m drivevla train --navsim-tree 2.0 $EXACT_COMMON experiment_name=l4_t3_exact_split train.max_steps=2 train.save_every_n_steps=2 > "$LOG_DIR/t3_exact_p1.log" 2>&1
@@ -293,12 +301,13 @@ phase_train() {
   echo "T3_EXACT_RCS: FULL=$T3A_RC P1=$T3B_RC P2=$T3C_RC"
   grep "\[epoch " "$LOG_DIR/t3_exact_full.log" | tail -n 4
   grep -E "resumed from|\[epoch " "$LOG_DIR/t3_exact_p2.log" | tail -n 4
+  rm -rf "$EXP_ROOT/l4_t3_exact_full" "$EXP_ROOT/l4_t3_exact_split"
 
   # T4: Non-blocking async DCP save (train.async_save=true)
   echo "=== [T4] Async DCP Checkpointing (train.async_save=true) ==="
   rm -rf "$EXP_ROOT/l4_t4_async_save"
   $PY -m drivevla train --navsim-tree 2.0 \
-    data=navsim agent=unidrivevla stage=stage1 \
+    data=navsim agent=unidrivevla stage=stage1 train_test_split=mini \
     agent.train_vlm=false agent.gradient_checkpointing=true \
     agent.vlm_path="$VLM_PRETRAINED_PATH" agent.attn_implementation=sdpa profile.hf_attn_impl=sdpa \
     cache_path="$NAVSIM_EXP_ROOT/lmdb_navsim20" +contract.require_cache_manifest=true \
@@ -312,12 +321,13 @@ phase_train() {
   T4_RC=$?
   echo "T4_ASYNC_SAVE_RC=$T4_RC"
   grep -E "\[epoch |Resume state written|train/loss=" "$LOG_DIR/t4_async_save.log" | tail -n 8
+  rm -rf "$EXP_ROOT/l4_t4_async_save/resume"
 
   # T5: Py123D / Flow features (flow_num_noise_draws=4 shared KV-cache + pred_ego_status_prob=0.5 + flow_noise_temperature=0.0)
   echo "=== [T5] Py123D Flow Upgrades (flow_num_noise_draws=4, ego_prob=0.5, zero_init temp=0.0) ==="
   rm -rf "$EXP_ROOT/l4_t5_flow4"
   $PY -m drivevla train --navsim-tree 2.0 \
-    data=navsim agent=unidrivevla stage=stage1 \
+    data=navsim agent=unidrivevla stage=stage1 train_test_split=mini \
     agent.train_vlm=false agent.gradient_checkpointing=true \
     agent.vlm_path="$VLM_PRETRAINED_PATH" agent.attn_implementation=sdpa profile.hf_attn_impl=sdpa \
     +profile.flow_num_noise_draws=4 +profile.train_pred_ego_status_prob=0.5 +profile.flow_noise_temperature=0.0 \
@@ -331,12 +341,13 @@ phase_train() {
   T5_RC=$?
   echo "T5_FLOW4_RC=$T5_RC"
   grep -E "\[epoch |train/loss=|max_mem_gib" "$LOG_DIR/t5_flow4.log" | tail -n 6
+  rm -rf "$EXP_ROOT/l4_t5_flow4"
 
   # T6: Multi-Domain Joint Training (nuscenes + navsim in one MultiProfilePolicy!)
   echo "=== [T6] Multi-Domain Joint Training (data=multidomain agent=multidomain: nuscenes + navsim) ==="
   rm -rf "$EXP_ROOT/l4_t6_multidomain"
   $PY -m drivevla train --navsim-tree 2.0 \
-    data=multidomain agent=multidomain stage=stage1 \
+    data=multidomain agent=multidomain stage=stage1 train_test_split=mini \
     ~profiles.b2d \
     'multidomain.sources=[{name:nuscenes,loader:nuscenes,weight:1.0,augment:null},{name:navsim,loader:navsim,weight:1.0,augment:null}]' \
     agent.train_vlm=false agent.gradient_checkpointing=true \
@@ -354,6 +365,7 @@ phase_train() {
   T6_RC=$?
   echo "T6_MULTIDOMAIN_RC=$T6_RC"
   grep -E "data=multidomain|\[epoch |train/loss=" "$LOG_DIR/t6_multidomain.log" | tail -n 8
+  rm -rf "$EXP_ROOT/l4_t6_multidomain/resume"
   ls -lh "$EXP_ROOT/l4_t6_multidomain/last.safetensors" 2>&1 || true
 
   # T7: Combined VQA + Planning Training (vqa=combined with real nuScenes CAM_FRONT JPEGs!)
@@ -376,7 +388,7 @@ print("WROTE_VQA_ROWS:", len(imgs))
 PYEOF
   rm -rf "$EXP_ROOT/l4_t7_vqa_combined"
   $PY -m drivevla train --navsim-tree 2.0 \
-    data=navsim agent=unidrivevla stage=stage1 vqa=combined \
+    data=navsim agent=unidrivevla stage=stage1 train_test_split=mini vqa=combined \
     "vqa.jsonl_paths=[\"$VQA_JSONL\"]" vqa.batch_size=1 vqa.num_workers=0 vqa.max_length=512 \
     agent.train_vlm=true agent.gradient_checkpointing=true \
     agent.vlm_path="$VLM_PRETRAINED_PATH" agent.attn_implementation=sdpa profile.hf_attn_impl=sdpa \
@@ -390,6 +402,7 @@ PYEOF
   T7_RC=$?
   echo "T7_VQA_COMBINED_RC=$T7_RC"
   grep -E "VQA mode=|\[epoch |loss_ar|train/loss=|OutOfMemoryError" "$LOG_DIR/t7_vqa_combined.log" | tail -n 10
+  rm -rf "$EXP_ROOT/l4_t7_vqa_combined"
 
   # T8: Fast nuScenes Stage 1 -> Stage 2 (optimal L4 config, keeps last.safetensors for Eval/Infer/Serve!)
   echo "=== [T8] nuScenes v1.0-mini Stage 1 -> Stage 2 (Optimal L4 Config) ==="
@@ -406,6 +419,7 @@ PYEOF
     dataloader.params.batch_size=1 dataloader.params.num_workers=2 dataloader.params.pin_memory=true \
     evaluator.name=null > "$LOG_DIR/t8_nusc_s1.log" 2>&1
   T8A_RC=$?
+  rm -rf "$EXP_ROOT/l4_nusc_s1/resume"
   STAGE1_CHECKPOINT="$EXP_ROOT/l4_nusc_s1/last.safetensors" \
   $PY -m drivevla train \
     data=nuscenes agent=unidrivevla stage=stage2 \
@@ -418,8 +432,10 @@ PYEOF
     dataloader.params.batch_size=1 dataloader.params.num_workers=2 dataloader.params.pin_memory=true \
     evaluator.name=null > "$LOG_DIR/t8_nusc_s2.log" 2>&1
   T8B_RC=$?
+  rm -rf "$EXP_ROOT/l4_nusc_s1" "$EXP_ROOT/l4_nusc_s2/resume"
   echo "T8_NUSC_RCS: S1=$T8A_RC S2=$T8B_RC"
   grep -E "\[epoch |initialized motion-enabled|train/loss=" "$LOG_DIR/t8_nusc_s1.log" "$LOG_DIR/t8_nusc_s2.log" | tail -n 10
+  df -h /content | tail -n 1
 
   echo "TRAIN_SUMMARY_RCS: T1=$T1_RC T2=$T2_RC T3A=$T3A_RC T3B=$T3B_RC T3C=$T3C_RC T4=$T4_RC T5=$T5_RC T6=$T6_RC T7=$T7_RC T8A=$T8A_RC T8B=$T8B_RC"
   echo "PHASE_TRAIN_DONE"
