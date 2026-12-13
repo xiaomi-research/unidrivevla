@@ -300,7 +300,7 @@ phase_train() {
     agent.vlm_path="$VLM_PRETRAINED_PATH" agent.attn_implementation=sdpa profile.hf_attn_impl=sdpa \
     cache_path="$NAVSIM_EXP_ROOT/lmdb_navsim20" +contract.require_cache_manifest=true \
     experiment_name=l4_t1_train_vlm_true output_dir="$EXP_ROOT/l4_t1_train_vlm_true" \
-    train.strategy=fsdp train.precision=bf16 train.reshard_after_forward=true \
+    train.strategy=fsdp train.precision=bf16 +train.reshard_after_forward=true \
     train.offload_saved_tensors=false train.global_batch=0 train.grad_accum=1 \
     train.max_steps=2 train.skip_validation=true train.async_save=false train.log_every=1 \
     dataloader.params.batch_size=1 dataloader.params.num_workers=2 dataloader.params.pin_memory=true \
@@ -446,7 +446,7 @@ PYEOF
     agent.vlm_path="$VLM_PRETRAINED_PATH" agent.attn_implementation=sdpa profile.hf_attn_impl=sdpa \
     cache_path="$NAVSIM_EXP_ROOT/lmdb_navsim20" +contract.require_cache_manifest=true \
     experiment_name=l4_t7_vqa_combined output_dir="$EXP_ROOT/l4_t7_vqa_combined" \
-    train.strategy=fsdp train.precision=bf16 train.reshard_after_forward=true \
+    train.strategy=fsdp train.precision=bf16 +train.reshard_after_forward=true \
     train.offload_saved_tensors=false train.global_batch=0 train.grad_accum=1 \
     train.max_steps=2 train.skip_validation=true train.async_save=false train.log_every=1 \
     dataloader.params.batch_size=1 dataloader.params.num_workers=0 \
@@ -508,7 +508,7 @@ phase_eval() {
   $PY -m drivevla infer \
     data=nuscenes agent.checkpoint_path="$NUSC_CKPT" \
     experiment_name=l4_e1_infer_nusc output_dir="$EXP_ROOT/l4_e1_infer_nusc" \
-    evaluator.name=nuscenes evaluator.nuscenes.num_shards=8 evaluator.nuscenes.shard_index=0 \
+    evaluator.name=nuscenes +evaluator.nuscenes.num_shards=8 +evaluator.nuscenes.shard_index=0 \
     dataloader.params.num_workers=2 > "$LOG_DIR/e1_infer_nusc.log" 2>&1
   E1_RC=$?
   echo "E1_INFER_RC=$E1_RC"
@@ -551,7 +551,8 @@ with open(info_path, "rb") as f:
 
 def rigid(rot, trans):
     m = np.eye(4, dtype=np.float64)
-    m[:3, :3] = Quaternion(rot).rotation_matrix
+    rot_arr = np.asarray(rot, dtype=np.float64)
+    m[:3, :3] = Quaternion(rot_arr).rotation_matrix if rot_arr.shape == (4,) else rot_arr
     m[:3, 3] = np.asarray(trans, dtype=np.float64)
     return m
 
@@ -649,7 +650,7 @@ PYEOF
 
   # E6: `python -m drivevla cache stats` + `soup_checkpoints` + `--ensemble`
   echo "=== [E6] drivevla cache stats + Model Soup + 2-Model GPU Ensemble ==="
-  $PY -m drivevla cache stats navsim --navsim-tree 2.0 --cache "$NAVSIM_EXP_ROOT/sample_cache_20" > "$LOG_DIR/e6_cache_stats.log" 2>&1
+  $PY -m drivevla cache stats --navsim-tree 2.0 data=navsim train_test_split=mini cache_path="$NAVSIM_EXP_ROOT/lmdb_navsim20" > "$LOG_DIR/e6_cache_stats.log" 2>&1
   E6_CACHE_RC=$?
   mkdir -p "$EXP_ROOT/l4_e6_souped"
   $PY -m drivevla.tools.soup_checkpoints \
@@ -728,7 +729,7 @@ phase_finish_remaining() {
     agent.vlm_path="$VLM_PRETRAINED_PATH" agent.attn_implementation=sdpa profile.hf_attn_impl=sdpa \
     cache_path="$NAVSIM_EXP_ROOT/lmdb_navsim20" +contract.require_cache_manifest=true \
     experiment_name=l4_t1_train_vlm_true output_dir="$EXP_ROOT/l4_t1_train_vlm_true" \
-    train.strategy=fsdp train.precision=bf16 train.reshard_after_forward=true \
+    train.strategy=fsdp train.precision=bf16 +train.reshard_after_forward=true \
     train.offload_saved_tensors=false train.global_batch=0 train.grad_accum=1 \
     train.max_steps=2 train.skip_validation=true train.async_save=false train.save_frozen_params=false train.log_every=1 \
     dataloader.params.batch_size=1 dataloader.params.num_workers=2 dataloader.params.pin_memory=true \
@@ -815,7 +816,7 @@ PYEOF
     agent.vlm_path="$VLM_PRETRAINED_PATH" agent.attn_implementation=sdpa profile.hf_attn_impl=sdpa \
     cache_path="$NAVSIM_EXP_ROOT/lmdb_navsim20" +contract.require_cache_manifest=true \
     experiment_name=l4_t7_vqa_combined output_dir="$EXP_ROOT/l4_t7_vqa_combined" \
-    train.strategy=fsdp train.precision=bf16 train.reshard_after_forward=true \
+    train.strategy=fsdp train.precision=bf16 +train.reshard_after_forward=true \
     train.offload_saved_tensors=false train.global_batch=0 train.grad_accum=1 \
     train.max_steps=2 train.skip_validation=true train.async_save=false train.save_frozen_params=false train.log_every=1 \
     dataloader.params.batch_size=1 dataloader.params.num_workers=0 \
@@ -833,13 +834,265 @@ PYEOF
   echo "PHASE_FINISH_REMAINING_DONE"
 }
 
+phase_closeout() {
+  echo "=== [PHASE: CLOSEOUT] Final 100% Green Pass (T1, T3 SIGTERM Exact Resume, T6+E3 Multi-Domain, T7 VQA, E1 Infer, E2 Live Serve, E6 Cache) ==="
+  ensure_mini_assets
+  METRIC20=/content/data/navsim/metric_cache_20
+
+  # 1. T1: REAL stage1 agent.train_vlm=true (LoRA + Vision Tower + Experts) via FSDP2 CPUOffloadPolicy on 22.5GB L4
+  echo "=== [C1] T1: stage1 agent.train_vlm=true (FSDP2 CPUOffloadPolicy) ==="
+  rm -rf "$EXP_ROOT/l4_t1_train_vlm_true"
+  DRIVEVLA_FSDP_CPU_OFFLOAD=1 $PY -m drivevla train --navsim-tree 2.0 \
+    data=navsim agent=unidrivevla stage=stage1 train_test_split=mini \
+    agent.train_vlm=true agent.gradient_checkpointing=true \
+    agent.vlm_path="$VLM_PRETRAINED_PATH" agent.attn_implementation=sdpa profile.hf_attn_impl=sdpa \
+    cache_path="$NAVSIM_EXP_ROOT/lmdb_navsim20" +contract.require_cache_manifest=true \
+    experiment_name=l4_t1_train_vlm_true output_dir="$EXP_ROOT/l4_t1_train_vlm_true" \
+    train.strategy=fsdp train.precision=bf16 +train.reshard_after_forward=true \
+    train.offload_saved_tensors=false train.global_batch=0 train.grad_accum=1 \
+    train.max_steps=2 train.skip_validation=true train.async_save=false train.save_frozen_params=false train.log_every=1 \
+    dataloader.params.batch_size=1 dataloader.params.num_workers=2 dataloader.params.pin_memory=true \
+    dataloader.sequence_split=0 evaluator.name=null > "$LOG_DIR/c1_t1_train_vlm_true.log" 2>&1
+  C1_RC=$?
+  echo "C1_T1_TRAIN_VLM_TRUE_RC=$C1_RC"
+  grep -E "trainable params:|parallel=fsdp2|\[epoch |train/loss=|Error" "$LOG_DIR/c1_t1_train_vlm_true.log" | tail -n 10
+  rm -rf "$EXP_ROOT/l4_t1_train_vlm_true"
+
+  # 2. T7: Combined VQA + Planning (vqa=combined, agent.train_vlm=true via FSDP2 CPUOffloadPolicy)
+  echo "=== [C2] T7: Combined VQA + Planning (vqa=combined, train_vlm=true) ==="
+  VQA_JSONL="$EXP_BASE/mini_vqa.jsonl"
+  rm -rf "$EXP_ROOT/l4_t7_vqa_combined"
+  DRIVEVLA_FSDP_CPU_OFFLOAD=1 $PY -m drivevla train --navsim-tree 2.0 \
+    data=navsim agent=unidrivevla stage=stage1 train_test_split=mini vqa=combined \
+    "vqa.jsonl_paths=[\"$VQA_JSONL\"]" vqa.batch_size=1 vqa.num_workers=0 vqa.max_length=512 \
+    agent.train_vlm=true agent.gradient_checkpointing=true \
+    agent.vlm_path="$VLM_PRETRAINED_PATH" agent.attn_implementation=sdpa profile.hf_attn_impl=sdpa \
+    cache_path="$NAVSIM_EXP_ROOT/lmdb_navsim20" +contract.require_cache_manifest=true \
+    experiment_name=l4_t7_vqa_combined output_dir="$EXP_ROOT/l4_t7_vqa_combined" \
+    train.strategy=fsdp train.precision=bf16 +train.reshard_after_forward=true \
+    train.offload_saved_tensors=false train.global_batch=0 train.grad_accum=1 \
+    train.max_steps=2 train.skip_validation=true train.async_save=false train.save_frozen_params=false train.log_every=1 \
+    dataloader.params.batch_size=1 dataloader.params.num_workers=0 \
+    dataloader.sequence_split=0 evaluator.name=null > "$LOG_DIR/c2_t7_vqa_combined.log" 2>&1
+  C2_RC=$?
+  echo "C2_T7_VQA_COMBINED_RC=$C2_RC"
+  grep -E "VQA mode=|parallel=fsdp2|\[epoch |loss_ar|train/loss=|Error" "$LOG_DIR/c2_t7_vqa_combined.log" | tail -n 10
+  rm -rf "$EXP_ROOT/l4_t7_vqa_combined"
+
+  # 3. T3: Exact Deterministic Resume with REAL SIGTERM preemption at step 2 + exact resume to step 4!
+  echo "=== [C3] T3: Exact Deterministic Resume (4 uninterrupted vs SIGTERM at step 2 -> exact resume to step 4) ==="
+  rm -rf "$EXP_ROOT/l4_c3_exact_full" "$EXP_ROOT/l4_c3_exact_split"
+  EXACT_COMMON="data=navsim agent=unidrivevla stage=stage1 train_test_split=mini agent.train_vlm=false agent.gradient_checkpointing=true agent.vlm_path=$VLM_PRETRAINED_PATH agent.attn_implementation=sdpa profile.hf_attn_impl=sdpa cache_path=$NAVSIM_EXP_ROOT/lmdb_navsim20 +contract.require_cache_manifest=true seed=0 train.strategy=ddp train.precision=bf16 train.ddp_cast_frozen_parameters=true train.offload_saved_tensors=false train.global_batch=0 train.grad_accum=1 train.exact_resume=true train.max_steps=4 train.skip_validation=true train.async_save=false train.save_frozen_params=false train.log_every=1 dataloader.params.batch_size=1 dataloader.params.num_workers=0 dataloader.sequence_split=0 evaluator.name=null"
+  $PY -m drivevla train --navsim-tree 2.0 $EXACT_COMMON experiment_name=l4_c3_exact_full output_dir="$EXP_ROOT/l4_c3_exact_full" train.save_every_n_steps=0 > "$LOG_DIR/c3_exact_full.log" 2>&1
+  C3A_RC=$?
+  $PY -m drivevla train --navsim-tree 2.0 $EXACT_COMMON experiment_name=l4_c3_exact_split output_dir="$EXP_ROOT/l4_c3_exact_split" train.save_every_n_steps=2 > "$LOG_DIR/c3_exact_p1.log" 2>&1 &
+  P1_PID=$!
+  for _ in $(seq 1 240); do
+    if ls "$EXP_ROOT/l4_c3_exact_split/resume"/step_00000002_*/trainer_state.pt >/dev/null 2>&1; then
+      kill -TERM "$P1_PID" 2>/dev/null || true
+      break
+    fi
+    kill -0 "$P1_PID" 2>/dev/null || break
+    sleep 1
+  done
+  wait "$P1_PID" 2>/dev/null || true
+  $PY -m drivevla train --navsim-tree 2.0 $EXACT_COMMON experiment_name=l4_c3_exact_split output_dir="$EXP_ROOT/l4_c3_exact_split" train.resume=true train.save_every_n_steps=0 > "$LOG_DIR/c3_exact_p2.log" 2>&1
+  C3B_RC=$?
+  echo "C3_EXACT_RCS: FULL=$C3A_RC RESUME=$C3B_RC"
+  grep "\[epoch " "$LOG_DIR/c3_exact_full.log" | tail -n 4
+  grep -E "resumed from|\[epoch " "$LOG_DIR/c3_exact_p2.log" | tail -n 4
+  if [ "$C3A_RC" -eq 0 ] && [ "$C3B_RC" -eq 0 ]; then
+    $PY - "$EXP_ROOT/l4_c3_exact_full/last.safetensors" "$EXP_ROOT/l4_c3_exact_split/last.safetensors" <<'PYEOF'
+import sys, torch
+from drivevla.distributed.checkpoint import load_model_checkpoint
+s1, _ = load_model_checkpoint(sys.argv[1])
+s2, _ = load_model_checkpoint(sys.argv[2])
+assert set(s1) == set(s2)
+diffs = [(s1[k].float() - s2[k].float()).abs().max().item() for k in s1 if s1[k].is_floating_point()]
+print(f"C3_EXACT_WEIGHT_DIFF: tensors={len(s1)} max_abs_diff={max(diffs):.3e}")
+PYEOF
+  fi
+  rm -rf "$EXP_ROOT/l4_c3_exact_full" "$EXP_ROOT/l4_c3_exact_split"
+
+  # 4. T6 + E3: Multi-Domain Joint Training (with pinned offload=true) -> Multi-Benchmark Eval (nuscenes + navsim)!
+  echo "=== [C4] T6+E3: Multi-Domain Training (nuscenes+navsim) -> Multi-Benchmark Eval ==="
+  rm -rf "$EXP_ROOT/l4_c4_multidomain" "$EXP_ROOT/l4_c4_multidomain_eval"
+  $PY -m drivevla train --navsim-tree 2.0 \
+    data=multidomain agent=multidomain stage=stage1 train_test_split=mini \
+    ~profiles.b2d ~agent.head_overrides.b2d \
+    'multidomain.sources=[{name:nuscenes,loader:nuscenes,weight:1.0,augment:null},{name:navsim,loader:navsim,weight:1.0,augment:null}]' \
+    agent.train_vlm=false agent.gradient_checkpointing=true \
+    agent.vlm_path="$VLM_PRETRAINED_PATH" agent.vae_path=null agent.attn_implementation=sdpa \
+    profiles.nuscenes.hf_attn_impl=sdpa profiles.nuscenes.compile_feature_fusion=false \
+    profiles.navsim.hf_attn_impl=sdpa \
+    nuscenes.occ_root=null \
+    cache_path="$NAVSIM_EXP_ROOT/lmdb_navsim20" \
+    experiment_name=l4_c4_multidomain output_dir="$EXP_ROOT/l4_c4_multidomain" \
+    train.strategy=ddp train.precision=bf16 train.ddp_cast_frozen_parameters=true \
+    train.offload_saved_tensors=true train.global_batch=0 train.grad_accum=1 \
+    train.max_steps=4 train.skip_validation=true train.async_save=false train.log_every=1 \
+    dataloader.params.batch_size=1 dataloader.params.num_workers=2 dataloader.params.pin_memory=true \
+    dataloader.sequence_split=0 evaluator.name=null > "$LOG_DIR/c4_t6_multidomain.log" 2>&1
+  C4A_RC=$?
+  rm -rf "$EXP_ROOT/l4_c4_multidomain/resume"
+  echo "C4A_MULTIDOMAIN_TRAIN_RC=$C4A_RC"
+  grep -E "data=multidomain|\[epoch |train/loss=|Error" "$LOG_DIR/c4_t6_multidomain.log" | tail -n 8
+  C4B_RC=1
+  if [ "$C4A_RC" -eq 0 ]; then
+    $PY -m drivevla eval --navsim-tree 2.0 \
+      --checkpoint "$EXP_ROOT/l4_c4_multidomain/last.safetensors" \
+      --benchmarks nuscenes navsim \
+      --output-dir "$EXP_ROOT/l4_c4_multidomain_eval" \
+      --html-report \
+      +evaluator.nuscenes.num_shards=8 +evaluator.nuscenes.shard_index=0 \
+      evaluator.navsim.split=mini \
+      evaluator.navsim.metric_cache_path="$METRIC20" \
+      'evaluator.navsim.overrides=["train_test_split.scene_filter.log_names=[2021.06.28.16.29.11_veh-38_01415_01821]","train_test_split.scene_filter.max_scenes=3","worker=sequential"]' \
+      dataloader.params.num_workers=2 > "$LOG_DIR/c4_e3_multidomain_eval.log" 2>&1
+    C4B_RC=$?
+    echo "C4B_MULTIDOMAIN_EVAL_RC=$C4B_RC"
+    cat "$EXP_ROOT/l4_c4_multidomain_eval/summary.md" 2>/dev/null || tail -n 20 "$LOG_DIR/c4_e3_multidomain_eval.log"
+  fi
+  rm -rf "$EXP_ROOT/l4_c4_multidomain"
+
+  # 5. Quick 1-step nuScenes ckpt -> E1 (`drivevla infer`) + E2 (LIVE `drivevla serve` NeuroNCAP HTTP GPU roundtrip!)
+  echo "=== [C5] E1 (drivevla infer) + E2 (LIVE drivevla serve NeuroNCAP HTTP GPU) ==="
+  rm -rf "$EXP_ROOT/l4_c5_nusc" "$EXP_ROOT/l4_c5_infer"
+  $PY -m drivevla train \
+    data=nuscenes agent=unidrivevla stage=stage1 \
+    agent.train_vlm=false agent.gradient_checkpointing=true \
+    agent.vlm_path="$VLM_PRETRAINED_PATH" agent.vae_path=null agent.attn_implementation=sdpa \
+    profile.hf_attn_impl=sdpa profile.compile_feature_fusion=false nuscenes.occ_root=null \
+    experiment_name=l4_c5_nusc output_dir="$EXP_ROOT/l4_c5_nusc" \
+    train.strategy=ddp train.precision=bf16 train.ddp_cast_frozen_parameters=true \
+    train.offload_saved_tensors=false train.global_batch=0 train.grad_accum=1 \
+    train.max_steps=1 train.skip_validation=true train.async_save=false train.log_every=1 \
+    dataloader.params.batch_size=1 dataloader.params.num_workers=2 dataloader.params.pin_memory=true \
+    evaluator.name=null > "$LOG_DIR/c5_nusc_ckpt.log" 2>&1
+  rm -rf "$EXP_ROOT/l4_c5_nusc/resume"
+
+  $PY -m drivevla infer \
+    data=nuscenes agent.checkpoint_path="$EXP_ROOT/l4_c5_nusc/last.safetensors" \
+    experiment_name=l4_c5_infer output_dir="$EXP_ROOT/l4_c5_infer" \
+    evaluator.name=nuscenes +evaluator.nuscenes.num_shards=8 +evaluator.nuscenes.shard_index=0 \
+    dataloader.params.num_workers=2 > "$LOG_DIR/c5_e1_infer.log" 2>&1
+  C5A_RC=$?
+  echo "C5A_E1_INFER_RC=$C5A_RC"
+  grep -E "eval nuscenes|L2_avg_1_2_3s|Error" "$LOG_DIR/c5_e1_infer.log" | tail -n 6
+
+  $PY -m drivevla serve \
+    --profile nuscenes --checkpoint "$EXP_ROOT/l4_c5_nusc/last.safetensors" \
+    --vlm-path "$VLM_PRETRAINED_PATH" \
+    --host 127.0.0.1 --port 19123 --device cuda \
+    --flow-noise-temperature 0.0 > "$LOG_DIR/c5_e2_serve.log" 2>&1 &
+  SERVE_PID=$!
+  $PY - "$NUSCENES_INFOS/nuscenes_infos_val.pkl" "$NUSCENES_ROOT" <<'PYEOF'
+import base64, io, json, pickle, sys, time, urllib.request
+from pathlib import Path
+import numpy as np
+from PIL import Image
+from pyquaternion import Quaternion
+import torch
+
+info_path, nusc_root = sys.argv[1], Path(sys.argv[2])
+base = "http://127.0.0.1:19123"
+for _ in range(120):
+    try:
+        with urllib.request.urlopen(f"{base}/alive", timeout=2) as r:
+            if r.status == 200 and json.loads(r.read()) is True:
+                break
+    except Exception:
+        time.sleep(1.0)
+else:
+    raise RuntimeError("NeuroNCAP server did not become alive within 120s")
+
+req_reset = urllib.request.Request(f"{base}/reset", data=b"{}", headers={"Content-Type": "application/json"}, method="POST")
+with urllib.request.urlopen(req_reset, timeout=10) as r:
+    assert r.status == 200 and json.loads(r.read()) is True
+
+with open(info_path, "rb") as f:
+    info = pickle.load(f)["infos"][0]
+
+def rigid(rot, trans):
+    m = np.eye(4, dtype=np.float64)
+    rot_arr = np.asarray(rot, dtype=np.float64)
+    m[:3, :3] = Quaternion(rot_arr).rotation_matrix if rot_arr.shape == (4,) else rot_arr
+    m[:3, 3] = np.asarray(trans, dtype=np.float64)
+    return m
+
+lidar2ego = rigid(info["lidar2ego_rotation"], info["lidar2ego_translation"])
+ego2world = rigid(info["ego2global_rotation"], info["ego2global_translation"])
+images_b64, cam2img, cam2ego = {}, {}, {}
+for cam_name in ("CAM_FRONT", "CAM_FRONT_RIGHT", "CAM_FRONT_LEFT", "CAM_BACK", "CAM_BACK_LEFT", "CAM_BACK_RIGHT"):
+    cam = info["cams"][cam_name]
+    p = Path(cam["data_path"])
+    if not p.is_absolute():
+        p = nusc_root / p
+    arr = np.array(Image.open(p).convert("RGB"), dtype=np.uint8, copy=True)
+    buf = io.BytesIO()
+    torch.save(torch.from_numpy(arr), buf)
+    images_b64[cam_name] = base64.b64encode(buf.getvalue()).decode("ascii")
+    s2l = rigid(cam["sensor2lidar_rotation"], cam["sensor2lidar_translation"])
+    cam2ego[cam_name] = (lidar2ego @ s2l).tolist()
+    cam2img[cam_name] = np.asarray(cam["cam_intrinsic"], dtype=np.float64).tolist()
+
+payload = {
+    "images": images_b64,
+    "ego2world": ego2world.tolist(),
+    "canbus": [0.0] * 16,
+    "timestamp": int(info["timestamp"]),
+    "command": 2,
+    "calibration": {"camera2image": cam2img, "camera2ego": cam2ego, "lidar2ego": lidar2ego.tolist()},
+}
+body = json.dumps(payload).encode("utf-8")
+t0 = time.perf_counter()
+req = urllib.request.Request(f"{base}/infer", data=body, headers={"Content-Type": "application/json"}, method="POST")
+with urllib.request.urlopen(req, timeout=120) as r:
+    assert r.status == 200
+    resp = json.loads(r.read())
+e2e_ms = (time.perf_counter() - t0) * 1000.0
+traj = np.asarray(resp["trajectory"], dtype=np.float64)
+assert traj.shape == (6, 2) and np.isfinite(traj).all(), f"bad traj {traj.shape}"
+print(f"SERVE_NEURONCAP_OK: http=200 traj_shape={traj.shape} e2e_ms={e2e_ms:.1f} aux_keys={sorted(resp.get('aux_outputs', {}).keys())}")
+PYEOF
+  C5B_RC=$?
+  kill "$SERVE_PID" 2>/dev/null || true
+  wait "$SERVE_PID" 2>/dev/null || true
+  echo "C5B_E2_SERVE_RC=$C5B_RC"
+  rm -rf "$EXP_ROOT/l4_c5_nusc" "$EXP_ROOT/l4_c5_infer"
+
+  # 6. E6_CACHE: `python -m drivevla cache stats`
+  echo "=== [C6] E6_CACHE: python -m drivevla cache stats ==="
+  $PY -m drivevla cache stats --navsim-tree 2.0 data=navsim train_test_split=mini cache_path="$NAVSIM_EXP_ROOT/lmdb_navsim20" > "$LOG_DIR/c6_cache_stats.log" 2>&1
+  C6_RC=$?
+  echo "C6_CACHE_STATS_RC=$C6_RC"
+  tail -n 12 "$LOG_DIR/c6_cache_stats.log"
+
+  # Backup updated logs & multidomain eval to Google Drive
+  if [ -d /content/drive/MyDrive ]; then
+    DRIVE_OUT=/content/drive/MyDrive/drivevla_colab/unidrivevla_l4_overnight
+    mkdir -p "$DRIVE_OUT/logs"
+    cp -f "$LOG_DIR"/*.log "$DRIVE_OUT/logs/" 2>/dev/null || true
+    if [ -d "$EXP_ROOT/l4_c4_multidomain_eval" ]; then
+      mkdir -p "$DRIVE_OUT/l4_c4_multidomain_eval"
+      cp -f "$EXP_ROOT/l4_c4_multidomain_eval/summary.json" "$EXP_ROOT/l4_c4_multidomain_eval/summary.md" "$EXP_ROOT/l4_c4_multidomain_eval/report.html" "$DRIVE_OUT/l4_c4_multidomain_eval/" 2>/dev/null || true
+    fi
+    echo "DRIVE_CLOSEOUT_BACKUP_OK"
+  fi
+
+  df -h /content | tail -n 1
+  echo "CLOSEOUT_SUMMARY_RCS: C1_T1=$C1_RC C2_T7=$C2_RC C3_FULL=$C3A_RC C3_RES=$C3B_RC C4_MULTI_TR=$C4A_RC C4_MULTI_EV=$C4B_RC C5_INFER=$C5A_RC C5_SERVE=$C5B_RC C6_CACHE=$C6_RC"
+  echo "PHASE_CLOSEOUT_DONE"
+}
+
 case "$PHASE" in
   bench)            phase_bench ;;
   bench_finish)     phase_bench_finish ;;
   bench_and_train)  phase_bench_finish; phase_train ;;
   finish_remaining) phase_finish_remaining ;;
+  closeout)         phase_closeout ;;
   train)            phase_train ;;
   eval)             phase_eval ;;
   all)              phase_bench; phase_train; phase_eval ;;
-  *) echo "Unknown phase: $PHASE (expected bench|bench_finish|bench_and_train|finish_remaining|train|eval|all)" >&2; exit 2 ;;
+  *) echo "Unknown phase: $PHASE (expected bench|bench_finish|bench_and_train|finish_remaining|closeout|train|eval|all)" >&2; exit 2 ;;
 esac
