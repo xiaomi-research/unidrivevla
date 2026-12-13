@@ -129,8 +129,28 @@ def _maybe_prepare_canbus_dir(rest: list) -> tuple:
     return cleaned, temp_dir
 
 
+def _patch_matplotlib_legacy_styles() -> None:
+    """Compatibility shim for nuscenes-devkit map_api.py on matplotlib >= 3.8 ('seaborn-whitegrid' renamed)."""
+    try:
+        import matplotlib.style as mpl_style
+    except ImportError:
+        return
+    if "seaborn-whitegrid" in getattr(mpl_style, "available", ()):
+        return
+    orig_use = mpl_style.use
+
+    def _compat_use(style):
+        if style == "seaborn-whitegrid":
+            fallback = "seaborn-v0_8-whitegrid" if "seaborn-v0_8-whitegrid" in mpl_style.available else "default"
+            return orig_use(fallback)
+        return orig_use(style)
+
+    mpl_style.use = _compat_use
+
+
 def nuscenes(args, rest) -> None:
     _install_mmcv_fallback_if_missing()
+    _patch_matplotlib_legacy_styles()
     cleaned_rest, temp_canbus = _maybe_prepare_canbus_dir(list(rest))
     try:
         if args.code:
