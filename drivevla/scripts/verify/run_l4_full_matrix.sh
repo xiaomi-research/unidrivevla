@@ -129,6 +129,7 @@ run_navsim_train_bench() {
     cache_path="$NAVSIM_EXP_ROOT/lmdb_navsim20" \
     +contract.require_cache_manifest=true \
     experiment_name="bench_${LABEL}" \
+    output_dir="$EXP_ROOT/bench_${LABEL}" \
     train.strategy=ddp train.precision=bf16 train.ddp_cast_frozen_parameters=true \
     train.global_batch=0 train.grad_accum=1 \
     train.skip_validation=true train.async_save=false \
@@ -232,18 +233,57 @@ phase_bench() {
   run_navsim_train_bench "after_optimal_l4" \
     train.offload_saved_tensors=false agent.gradient_checkpointing=true \
     train.max_steps=4 train.save_every_n_steps=0 \
-    dataloader.params.num_workers=2 dataloader.params.pin_memory=true dataloader.params.persistent_workers=true
+    dataloader.params.num_workers=2 dataloader.params.pin_memory=true +dataloader.params.persistent_workers=true
   rm -rf "$EXP_ROOT/bench_after_optimal_l4/resume"
 
   echo "=== [B5] Optimal L4 + torch.compile (block-level) ==="
   run_navsim_train_bench "after_optimal_l4_compile" \
     train.offload_saved_tensors=false agent.gradient_checkpointing=true train.compile=true \
     train.max_steps=4 train.save_every_n_steps=0 \
-    dataloader.params.num_workers=2 dataloader.params.pin_memory=true dataloader.params.persistent_workers=true
+    dataloader.params.num_workers=2 dataloader.params.pin_memory=true +dataloader.params.persistent_workers=true
   rm -rf "$EXP_ROOT/bench_after_optimal_l4_compile"
 
   df -h /content | tail -n 1
   echo "PHASE_BENCH_DONE"
+}
+
+phase_bench_finish() {
+  echo "=== [PHASE: BENCH_FINISH] Infer/Export/Copy Before vs After + Reclaim 34GB + Optimal L4 & Compile ==="
+  ensure_mini_assets
+  AFTER_COMMIT=$(git rev-parse --short HEAD)
+  BEFORE_CKPT=$(ls "$NAVSIM_EXP_ROOT"/bench_before_offload/*/last.safetensors 2>/dev/null | head -n 1 || true)
+  AFTER_CKPT=$(ls "$NAVSIM_EXP_ROOT"/bench_after_offload_sameflags/*/last.safetensors 2>/dev/null | head -n 1 || true)
+
+  if [ -n "$BEFORE_CKPT" ]; then
+    echo ">>> Measuring copy_ckpt + infer + export_model_state on BEFORE ($BEFORE_COMMIT) <<<"
+    git checkout -q "$BEFORE_COMMIT"
+    bench_infer_export_copy "before_$BEFORE_COMMIT" "$BEFORE_CKPT"
+    git checkout -q quirk-fix
+    rm -rf "$NAVSIM_EXP_ROOT/bench_before_offload"
+  fi
+  if [ -n "$AFTER_CKPT" ]; then
+    echo ">>> Measuring copy_ckpt + infer + export_model_state on AFTER ($AFTER_COMMIT) <<<"
+    bench_infer_export_copy "after_$AFTER_COMMIT" "$AFTER_CKPT"
+    rm -rf "$NAVSIM_EXP_ROOT/bench_after_offload_sameflags"
+  fi
+  df -h /content | tail -n 1
+
+  echo "=== [B4] Optimal L4 Infra Config (no CPU offload + grad_ckpt + num_workers=2 + pin_memory) ==="
+  run_navsim_train_bench "after_optimal_l4" \
+    train.offload_saved_tensors=false agent.gradient_checkpointing=true \
+    train.max_steps=4 train.save_every_n_steps=0 \
+    dataloader.params.num_workers=2 dataloader.params.pin_memory=true +dataloader.params.persistent_workers=true
+  rm -rf "$EXP_ROOT/bench_after_optimal_l4/resume"
+
+  echo "=== [B5] Optimal L4 + torch.compile (block-level) ==="
+  run_navsim_train_bench "after_optimal_l4_compile" \
+    train.offload_saved_tensors=false agent.gradient_checkpointing=true train.compile=true \
+    train.max_steps=4 train.save_every_n_steps=0 \
+    dataloader.params.num_workers=2 dataloader.params.pin_memory=true +dataloader.params.persistent_workers=true
+  rm -rf "$EXP_ROOT/bench_after_optimal_l4_compile"
+
+  df -h /content | tail -n 1
+  echo "PHASE_BENCH_FINISH_DONE"
 }
 
 phase_train() {
@@ -258,7 +298,7 @@ phase_train() {
     agent.train_vlm=true agent.gradient_checkpointing=true \
     agent.vlm_path="$VLM_PRETRAINED_PATH" agent.attn_implementation=sdpa profile.hf_attn_impl=sdpa \
     cache_path="$NAVSIM_EXP_ROOT/lmdb_navsim20" +contract.require_cache_manifest=true \
-    experiment_name=l4_t1_train_vlm_true \
+    experiment_name=l4_t1_train_vlm_true output_dir="$EXP_ROOT/l4_t1_train_vlm_true" \
     train.strategy=ddp train.precision=bf16 train.ddp_cast_frozen_parameters=true \
     train.offload_saved_tensors=true train.global_batch=0 train.grad_accum=1 \
     train.max_steps=2 train.skip_validation=true train.async_save=false train.log_every=1 \
@@ -277,7 +317,7 @@ phase_train() {
     agent.train_vlm=false agent.gradient_checkpointing=true \
     agent.vlm_path="$VLM_PRETRAINED_PATH" agent.attn_implementation=sdpa profile.hf_attn_impl=sdpa \
     cache_path="$NAVSIM_EXP_ROOT/lmdb_navsim20" +contract.require_cache_manifest=true \
-    experiment_name=l4_t2_fsdp2 \
+    experiment_name=l4_t2_fsdp2 output_dir="$EXP_ROOT/l4_t2_fsdp2" \
     train.strategy=fsdp train.precision=bf16 train.offload_saved_tensors=false \
     train.global_batch=0 train.grad_accum=1 train.max_steps=2 \
     train.skip_validation=true train.async_save=false train.log_every=1 \
@@ -292,15 +332,26 @@ phase_train() {
   echo "=== [T3] Exact Deterministic Resume (4 uninterrupted vs 2+2 resumed) ==="
   rm -rf "$EXP_ROOT/l4_t3_exact_full" "$EXP_ROOT/l4_t3_exact_split"
   EXACT_COMMON="data=navsim agent=unidrivevla stage=stage1 train_test_split=mini agent.train_vlm=false agent.gradient_checkpointing=true agent.vlm_path=$VLM_PRETRAINED_PATH agent.attn_implementation=sdpa profile.hf_attn_impl=sdpa cache_path=$NAVSIM_EXP_ROOT/lmdb_navsim20 +contract.require_cache_manifest=true seed=0 train.strategy=ddp train.precision=bf16 train.ddp_cast_frozen_parameters=true train.offload_saved_tensors=false train.global_batch=0 train.grad_accum=1 train.exact_resume=true train.skip_validation=true train.async_save=false train.log_every=1 dataloader.params.batch_size=1 dataloader.params.num_workers=0 dataloader.sequence_split=0 evaluator.name=null"
-  $PY -m drivevla train --navsim-tree 2.0 $EXACT_COMMON experiment_name=l4_t3_exact_full train.max_steps=4 train.save_every_n_steps=0 > "$LOG_DIR/t3_exact_full.log" 2>&1
+  $PY -m drivevla train --navsim-tree 2.0 $EXACT_COMMON experiment_name=l4_t3_exact_full output_dir="$EXP_ROOT/l4_t3_exact_full" train.max_steps=4 train.save_every_n_steps=0 > "$LOG_DIR/t3_exact_full.log" 2>&1
   T3A_RC=$?
-  $PY -m drivevla train --navsim-tree 2.0 $EXACT_COMMON experiment_name=l4_t3_exact_split train.max_steps=2 train.save_every_n_steps=2 > "$LOG_DIR/t3_exact_p1.log" 2>&1
+  $PY -m drivevla train --navsim-tree 2.0 $EXACT_COMMON experiment_name=l4_t3_exact_split output_dir="$EXP_ROOT/l4_t3_exact_split" train.max_steps=2 train.save_every_n_steps=2 > "$LOG_DIR/t3_exact_p1.log" 2>&1
   T3B_RC=$?
-  $PY -m drivevla train --navsim-tree 2.0 $EXACT_COMMON experiment_name=l4_t3_exact_split train.resume=true train.max_steps=4 train.save_every_n_steps=0 > "$LOG_DIR/t3_exact_p2.log" 2>&1
+  $PY -m drivevla train --navsim-tree 2.0 $EXACT_COMMON experiment_name=l4_t3_exact_split output_dir="$EXP_ROOT/l4_t3_exact_split" train.resume=true train.max_steps=4 train.save_every_n_steps=0 > "$LOG_DIR/t3_exact_p2.log" 2>&1
   T3C_RC=$?
   echo "T3_EXACT_RCS: FULL=$T3A_RC P1=$T3B_RC P2=$T3C_RC"
   grep "\[epoch " "$LOG_DIR/t3_exact_full.log" | tail -n 4
   grep -E "resumed from|\[epoch " "$LOG_DIR/t3_exact_p2.log" | tail -n 4
+  if [ "$T3A_RC" -eq 0 ] && [ "$T3C_RC" -eq 0 ]; then
+    $PY - "$EXP_ROOT/l4_t3_exact_full/last.safetensors" "$EXP_ROOT/l4_t3_exact_split/last.safetensors" <<'PYEOF'
+import sys, torch
+from drivevla.distributed.checkpoint import load_model_checkpoint
+s1, _ = load_model_checkpoint(sys.argv[1])
+s2, _ = load_model_checkpoint(sys.argv[2])
+assert set(s1) == set(s2)
+diffs = [(s1[k].float() - s2[k].float()).abs().max().item() for k in s1 if s1[k].is_floating_point()]
+print(f"T3_EXACT_WEIGHT_DIFF: tensors={len(s1)} max_abs_diff={max(diffs):.3e}")
+PYEOF
+  fi
   rm -rf "$EXP_ROOT/l4_t3_exact_full" "$EXP_ROOT/l4_t3_exact_split"
 
   # T4: Non-blocking async DCP save (train.async_save=true)
@@ -311,7 +362,7 @@ phase_train() {
     agent.train_vlm=false agent.gradient_checkpointing=true \
     agent.vlm_path="$VLM_PRETRAINED_PATH" agent.attn_implementation=sdpa profile.hf_attn_impl=sdpa \
     cache_path="$NAVSIM_EXP_ROOT/lmdb_navsim20" +contract.require_cache_manifest=true \
-    experiment_name=l4_t4_async_save \
+    experiment_name=l4_t4_async_save output_dir="$EXP_ROOT/l4_t4_async_save" \
     train.strategy=ddp train.precision=bf16 train.ddp_cast_frozen_parameters=true \
     train.offload_saved_tensors=false train.global_batch=0 train.grad_accum=1 \
     train.max_steps=4 train.save_every_n_steps=2 train.skip_validation=true \
@@ -332,7 +383,7 @@ phase_train() {
     agent.vlm_path="$VLM_PRETRAINED_PATH" agent.attn_implementation=sdpa profile.hf_attn_impl=sdpa \
     +profile.flow_num_noise_draws=4 +profile.train_pred_ego_status_prob=0.5 +profile.flow_noise_temperature=0.0 \
     cache_path="$NAVSIM_EXP_ROOT/lmdb_navsim20" +contract.require_cache_manifest=true \
-    experiment_name=l4_t5_flow4 \
+    experiment_name=l4_t5_flow4 output_dir="$EXP_ROOT/l4_t5_flow4" \
     train.strategy=ddp train.precision=bf16 train.ddp_cast_frozen_parameters=true \
     train.offload_saved_tensors=false train.global_batch=0 train.grad_accum=1 \
     train.max_steps=3 train.skip_validation=true train.async_save=false train.log_every=1 \
@@ -356,7 +407,7 @@ phase_train() {
     profiles.navsim.hf_attn_impl=sdpa \
     nuscenes.occ_root=null \
     cache_path="$NAVSIM_EXP_ROOT/lmdb_navsim20" \
-    experiment_name=l4_t6_multidomain \
+    experiment_name=l4_t6_multidomain output_dir="$EXP_ROOT/l4_t6_multidomain" \
     train.strategy=ddp train.precision=bf16 train.ddp_cast_frozen_parameters=true \
     train.offload_saved_tensors=false train.global_batch=0 train.grad_accum=1 \
     train.max_steps=4 train.skip_validation=true train.async_save=false train.log_every=1 \
@@ -393,7 +444,7 @@ PYEOF
     agent.train_vlm=true agent.gradient_checkpointing=true \
     agent.vlm_path="$VLM_PRETRAINED_PATH" agent.attn_implementation=sdpa profile.hf_attn_impl=sdpa \
     cache_path="$NAVSIM_EXP_ROOT/lmdb_navsim20" +contract.require_cache_manifest=true \
-    experiment_name=l4_t7_vqa_combined \
+    experiment_name=l4_t7_vqa_combined output_dir="$EXP_ROOT/l4_t7_vqa_combined" \
     train.strategy=ddp train.precision=bf16 train.ddp_cast_frozen_parameters=true \
     train.offload_saved_tensors=true train.global_batch=0 train.grad_accum=1 \
     train.max_steps=2 train.skip_validation=true train.async_save=false train.log_every=1 \
@@ -412,7 +463,7 @@ PYEOF
     agent.train_vlm=false agent.gradient_checkpointing=true \
     agent.vlm_path="$VLM_PRETRAINED_PATH" agent.vae_path=null agent.attn_implementation=sdpa \
     profile.hf_attn_impl=sdpa profile.compile_feature_fusion=false nuscenes.occ_root=null \
-    experiment_name=l4_nusc_s1 \
+    experiment_name=l4_nusc_s1 output_dir="$EXP_ROOT/l4_nusc_s1" \
     train.strategy=ddp train.precision=bf16 train.ddp_cast_frozen_parameters=true \
     train.offload_saved_tensors=false train.global_batch=0 train.grad_accum=1 \
     train.max_steps=2 train.skip_validation=true train.async_save=false train.log_every=1 \
@@ -425,7 +476,7 @@ PYEOF
     data=nuscenes agent=unidrivevla stage=stage2 \
     agent.vlm_path="$VLM_PRETRAINED_PATH" agent.vae_path=null agent.attn_implementation=sdpa \
     profile.hf_attn_impl=sdpa profile.compile_feature_fusion=false nuscenes.occ_root=null \
-    experiment_name=l4_nusc_s2 \
+    experiment_name=l4_nusc_s2 output_dir="$EXP_ROOT/l4_nusc_s2" \
     train.strategy=ddp train.precision=bf16 train.ddp_cast_frozen_parameters=true \
     train.offload_saved_tensors=false train.global_batch=0 train.grad_accum=1 \
     train.max_steps=2 train.skip_validation=true train.async_save=false train.log_every=1 \
@@ -455,7 +506,7 @@ phase_eval() {
   rm -rf "$EXP_ROOT/l4_e1_infer_nusc"
   $PY -m drivevla infer \
     data=nuscenes agent.checkpoint_path="$NUSC_CKPT" \
-    experiment_name=l4_e1_infer_nusc \
+    experiment_name=l4_e1_infer_nusc output_dir="$EXP_ROOT/l4_e1_infer_nusc" \
     evaluator.name=nuscenes evaluator.nuscenes.num_shards=8 evaluator.nuscenes.shard_index=0 \
     dataloader.params.num_workers=2 > "$LOG_DIR/e1_infer_nusc.log" 2>&1
   E1_RC=$?
@@ -639,9 +690,11 @@ PYEOF
 }
 
 case "$PHASE" in
-  bench) phase_bench ;;
-  train) phase_train ;;
-  eval)  phase_eval ;;
-  all)   phase_bench; phase_train; phase_eval ;;
-  *) echo "Unknown phase: $PHASE (expected bench|train|eval|all)" >&2; exit 2 ;;
+  bench)           phase_bench ;;
+  bench_finish)    phase_bench_finish ;;
+  bench_and_train) phase_bench_finish; phase_train ;;
+  train)           phase_train ;;
+  eval)            phase_eval ;;
+  all)             phase_bench; phase_train; phase_eval ;;
+  *) echo "Unknown phase: $PHASE (expected bench|bench_finish|bench_and_train|train|eval|all)" >&2; exit 2 ;;
 esac
