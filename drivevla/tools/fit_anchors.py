@@ -240,6 +240,13 @@ def main() -> None:
         [1.0, 1.0, 1.0, 0.0, 1.0, 0.0, 0.0, 0.0]
     det = np.concatenate([det, np.tile(det_suffix, (K_DET, 1))], axis=1).astype(np.float32)
 
+    if not lines and args.development_fill_missing_motion:
+        xs = np.linspace(-15.0, 15.0, 10) if native else np.linspace(-30.0, 30.0, 10)
+        ys = np.linspace(-30.0, 30.0, 10) if native else np.linspace(-15.0, 15.0, 10)
+        gx, gy = np.meshgrid(xs, ys, indexing="ij")
+        lines = [np.array([x, y], dtype=np.float64) for x, y in zip(gx.ravel(), gy.ravel())]
+        print("warning: [SMOKE ONLY] no map polylines present; using 10x10 grid for development map anchors")
+
     map_centres = kmeans(
         np.stack(lines), K_MAP, seed=seed,
         allow_development_pad=bool(args.development_fill_missing_motion),

@@ -567,7 +567,8 @@ def head_kwargs(profile: Profile, vlm_path: str, vae_path: Optional[str], train_
     reverse = [profile.det_classes.index(c) for c in profile.reverse_classes if c in profile.det_classes]
     yawless = [profile.det_classes.index(c) for c in profile.yawless_classes if c in profile.det_classes]
     height, width = profile.image_hw
-    attn = lambda dims: dict(type="MultiheadFlashAttention", embed_dims=dims, num_heads=groups, batch_first=True, dropout=drop)  # noqa: E731
+    attn_type = "MultiheadFlashAttention" if profile.hf_attn_impl == "flash_attention_2" else "MultiheadSDPAAttention"
+    attn = lambda dims: dict(type=attn_type, embed_dims=dims, num_heads=groups, batch_first=True, dropout=drop)  # noqa: E731
     size_clamp = profile.box_size_clamp
     from_anchor = profile.keypoint_from_anchor
     motion_anchor_encoder = profile.motion_anchor_encoder or "SparseBox3DEncoder"

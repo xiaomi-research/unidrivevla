@@ -91,6 +91,7 @@ if should_run assets; then
       --root-path "${NUSCENES_ROOT}" \
       --canbus "${NUSCENES_ROOT}" \
       --allow-missing-canbus \
+      --allow-missing-map-expansion \
       --version "${NUSCENES_VERSION}" \
       --out-dir "${WORK_ROOT}/nuscenes_infos" \
       --extra-tag nuscenes)

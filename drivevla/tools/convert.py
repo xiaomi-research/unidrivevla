@@ -148,6 +148,40 @@ def _patch_matplotlib_legacy_styles() -> None:
     mpl_style.use = _compat_use
 
 
+def _maybe_stub_missing_map_expansion(rest: list) -> list:
+    """When `--allow-missing-map-expansion` is set and `<root-path>/maps/expansion` is absent
+    (e.g. official v1.0-mini.tgz without the separate map expansion zip), stub `NuscMapExtractor`
+    so `nuscenes_converter.py` emits empty `map_annos` instead of failing."""
+    allow_missing = "--allow-missing-map-expansion" in rest
+    cleaned = [item for item in rest if item != "--allow-missing-map-expansion"]
+    if not allow_missing:
+        return cleaned
+    root_path = None
+    for idx, tok in enumerate(cleaned):
+        if tok == "--root-path" and idx + 1 < len(cleaned):
+            root_path = Path(cleaned[idx + 1])
+            break
+    if root_path is not None and (root_path / "maps" / "expansion").is_dir():
+        return cleaned
+
+    map_mod = types.ModuleType("projects.mmdet3d_plugin.datasets.map_utils.nuscmap_extractor")
+
+    class _EmptyNuscMapExtractor:
+        def __init__(self, data_root, roi_size):
+            self.roi_size = roi_size
+
+        def get_map_geom(self, location, translation, rotation):
+            return {"ped_crossing": [], "divider": [], "boundary": []}
+
+    map_mod.NuscMapExtractor = _EmptyNuscMapExtractor
+    pkg = types.ModuleType("projects.mmdet3d_plugin.datasets.map_utils")
+    pkg.__path__ = []
+    pkg.nuscmap_extractor = map_mod
+    sys.modules["projects.mmdet3d_plugin.datasets.map_utils"] = pkg
+    sys.modules["projects.mmdet3d_plugin.datasets.map_utils.nuscmap_extractor"] = map_mod
+    return cleaned
+
+
 def nuscenes(args, rest) -> None:
     _install_mmcv_fallback_if_missing()
     _patch_matplotlib_legacy_styles()
@@ -165,6 +199,7 @@ def nuscenes(args, rest) -> None:
         else:
             converter = os.path.join(VENDOR, "nuscenes_converter.py")
             _stub_map_utils(VENDOR)
+        cleaned_rest = _maybe_stub_missing_map_expansion(cleaned_rest)
         sys.argv = ["nuscenes_converter.py", "nuscenes", *cleaned_rest]
         runpy.run_path(converter, run_name="__main__")
     finally:

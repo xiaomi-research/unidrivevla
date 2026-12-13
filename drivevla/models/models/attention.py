@@ -6,6 +6,7 @@ from importlib import import_module
 
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 from torch.nn.functional import linear
 from torch.nn.init import xavier_uniform_, constant_
 
@@ -291,6 +292,125 @@ class MultiheadFlashAttention(BaseModule):
             k=key,
             v=value,
             key_padding_mask=key_padding_mask)[0]
+
+        if not self.batch_first:
+            out = out.transpose(0, 1)
+
+        return identity + self.dropout_layer(self.proj_drop(out))
+
+
+class SDPAMHA(nn.Module):
+    """PyTorch native scaled_dot_product_attention drop-in with state_dict keys identical to FlashMHA."""
+
+    def __init__(self, embed_dim, num_heads, bias=True, batch_first=True, attention_dropout=0.0,
+                 causal=False, device=None, dtype=None, **kwargs) -> None:
+        assert batch_first
+        super().__init__()
+        self.embed_dim = embed_dim
+        self.causal = causal
+        self.bias = bias
+        self.num_heads = num_heads
+        self.dropout_p = float(attention_dropout)
+        assert self.embed_dim % num_heads == 0, "self.kdim must be divisible by num_heads"
+        self.head_dim = self.embed_dim // num_heads
+
+        self.in_proj_weight = nn.Parameter(torch.empty((3 * embed_dim, embed_dim)))
+        if bias:
+            self.in_proj_bias = nn.Parameter(torch.empty(3 * embed_dim))
+        else:
+            self.register_parameter('in_proj_bias', None)
+        self.out_proj = nn.Linear(embed_dim, embed_dim, bias=bias)
+        self._reset_parameters()
+
+    def _reset_parameters(self) -> None:
+        xavier_uniform_(self.in_proj_weight)
+        if self.in_proj_bias is not None:
+            constant_(self.in_proj_bias, 0.)
+            constant_(self.out_proj.bias, 0.)
+
+    def forward(self, q, k, v, key_padding_mask=None):
+        q, k, v = _in_projection_packed(q, k, v, self.in_proj_weight, self.in_proj_bias)
+        q = rearrange(q, 'b s (h d) -> b h s d', h=self.num_heads)
+        k = rearrange(k, 'b s (h d) -> b h s d', h=self.num_heads)
+        v = rearrange(v, 'b s (h d) -> b h s d', h=self.num_heads)
+        attn_mask = None
+        if key_padding_mask is not None:
+            attn_mask = key_padding_mask[:, None, None, :].to(torch.bool)
+        context = F.scaled_dot_product_attention(
+            q,
+            k,
+            v,
+            attn_mask=attn_mask,
+            dropout_p=self.dropout_p if self.training else 0.0,
+            is_causal=self.causal and attn_mask is None,
+        )
+        out = rearrange(context, 'b h s d -> b s (h d)')
+        return self.out_proj(out), None
+
+
+@ATTENTION.register_module()
+class MultiheadSDPAAttention(BaseModule):
+    """Flash-free SDPA counterpart of MultiheadFlashAttention with identical state_dict keys."""
+
+    def __init__(self,
+                 embed_dims,
+                 num_heads,
+                 attn_drop=0.,
+                 proj_drop=0.,
+                 dropout_layer=None,
+                 init_cfg=None,
+                 batch_first=True,
+                 **kwargs):
+        super(MultiheadSDPAAttention, self).__init__(init_cfg)
+        dropout_layer = dict(type='Dropout', drop_prob=0.) if dropout_layer is None else dict(dropout_layer)
+        if 'dropout' in kwargs:
+            attn_drop = kwargs['dropout']
+            dropout_layer['drop_prob'] = kwargs.pop('dropout')
+
+        self.embed_dims = embed_dims
+        self.num_heads = num_heads
+        self.batch_first = bool(batch_first)
+        self.attn = SDPAMHA(
+            embed_dim=embed_dims,
+            num_heads=num_heads,
+            attention_dropout=attn_drop,
+            batch_first=True,
+            **kwargs,
+        )
+        self.proj_drop = nn.Dropout(proj_drop)
+        self.dropout_layer = build_dropout(dropout_layer) if dropout_layer else nn.Identity()
+
+    @deprecated_api_warning({'residual': 'identity'}, cls_name='MultiheadAttention')
+    def forward(self,
+                query,
+                key=None,
+                value=None,
+                identity=None,
+                query_pos=None,
+                key_pos=None,
+                attn_mask=None,
+                key_padding_mask=None,
+                **kwargs):
+        assert attn_mask is None, 'attn mask not supported now.'
+        if key is None:
+            key = query
+        if value is None:
+            value = key
+        if identity is None:
+            identity = query
+        if key_pos is None and query_pos is not None and query_pos.shape == key.shape:
+            key_pos = query_pos
+        if query_pos is not None:
+            query = query + query_pos
+        if key_pos is not None:
+            key = key + key_pos
+
+        if not self.batch_first:
+            query = query.transpose(0, 1)
+            key = key.transpose(0, 1)
+            value = value.transpose(0, 1)
+
+        out = self.attn(q=query, k=key, v=value, key_padding_mask=key_padding_mask)[0]
 
         if not self.batch_first:
             out = out.transpose(0, 1)
