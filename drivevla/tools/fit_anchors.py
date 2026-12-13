@@ -30,19 +30,27 @@ K_DET, K_MAP, K_MOTION = 900, 100, 6
 DIST_M = 55.0
 
 
-def compose(overrides):
+def compose(overrides, navsim_tree=None):
     from hydra import compose as hydra_compose, initialize_config_dir
+    from drivevla.navsim_devkit import ensure_navsim_on_path
 
+    ensure_navsim_on_path(navsim_tree)
     with initialize_config_dir(config_dir=str(PACKAGE / "config"), version_base=None):
         return hydra_compose(config_name="train", overrides=overrides)
 
 
-def kmeans(points: np.ndarray, k: int, seed: int = 0) -> np.ndarray:
+def kmeans(points: np.ndarray, k: int, seed: int = 0, *, allow_development_pad: bool = False) -> np.ndarray:
     from sklearn.cluster import KMeans
 
     points = np.asarray(points, dtype=np.float64)
     if len(points) < k:
-        raise RuntimeError(f"{len(points)} points for {k} clusters")
+        if not allow_development_pad or len(points) == 0:
+            raise RuntimeError(f"{len(points)} points for {k} clusters")
+        rng = np.random.default_rng(0 if seed is None else seed)
+        pad_idx = rng.integers(0, len(points), size=k - len(points))
+        noise = rng.normal(0.0, 1e-3, size=(k - len(points), points.shape[1]))
+        points = np.concatenate([points, points[pad_idx] + noise], axis=0)
+        print(f"warning: [SMOKE ONLY] padded {len(points) - len(pad_idx)} points to {k} for development anchor fit")
     # The main scripts use KMeans(n_clusters=k) with sklearn defaults (random_state=None).
     model = KMeans(n_clusters=k) if seed is None else KMeans(n_clusters=k, random_state=seed)
     return model.fit(points).cluster_centers_
@@ -170,12 +178,14 @@ def main() -> None:
     parser.add_argument("--out", type=Path)
     parser.add_argument("--seed", type=int, help="seed a new fit; default preserves official native KMeans randomness")
     parser.add_argument("--replace-existing", action="store_true", help="replace existing anchor files explicitly")
+    parser.add_argument("--navsim-tree", choices=("1.1", "2.0"), default=None,
+                        help="select vendored NAVSIM devkit tree when fitting NAVSIM anchors")
     parser.add_argument("--development-fill-missing-motion", action="store_true",
-                        help="fill underpopulated native motion classes with zero anchors for smoke construction only")
+                        help="fill underpopulated native motion classes / tiny smoke splits for smoke construction only")
     args, overrides = parser.parse_known_args()
     if args.stride < 1:
         parser.error("--stride must be positive")
-    cfg = compose(overrides)
+    cfg = compose(overrides, navsim_tree=args.navsim_tree)
     profile = Profile.from_config(cfg.profile)
     dataset = LOADERS[loader_name(cfg)](cfg, None, "train")
     steps = profile.motion_steps
@@ -222,12 +232,18 @@ def main() -> None:
                 motion[label].append(np.stack([c * rel[:, 0] + s * rel[:, 1],
                                                -s * rel[:, 0] + c * rel[:, 1]], 1).reshape(-1))
 
-    det = kmeans(np.concatenate(centres), K_DET, seed=seed)
+    det = kmeans(
+        np.concatenate(centres), K_DET, seed=seed,
+        allow_development_pad=bool(args.development_fill_missing_motion),
+    )
     det_suffix = [1.0, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0] if native else \
         [1.0, 1.0, 1.0, 0.0, 1.0, 0.0, 0.0, 0.0]
     det = np.concatenate([det, np.tile(det_suffix, (K_DET, 1))], axis=1).astype(np.float32)
 
-    map_centres = kmeans(np.stack(lines), K_MAP, seed=seed)
+    map_centres = kmeans(
+        np.stack(lines), K_MAP, seed=seed,
+        allow_development_pad=bool(args.development_fill_missing_motion),
+    )
     map_anchors = map_segments(map_centres, profile.map_points, b2d, seed=seed, native=native).astype(np.float32)
 
     clusters = []

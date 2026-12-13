@@ -87,6 +87,7 @@ drivevla = [
     "tools/data_converter/map_utils/*.py",
     "scripts/train/*.sh",
     "scripts/infer/*.sh",
+    "scripts/verify/*.sh",
     "scripts/infer/unidrivevla_lead_agent.py",
     "tools/*.py",
     "docs/*.md",

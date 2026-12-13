@@ -17,9 +17,11 @@ from drivevla.adapters.unidrivevla import Profile  # noqa: E402
 from drivevla.data import LOADERS, loader_name  # noqa: E402
 
 
-def compose(overrides):
+def compose(overrides, navsim_tree=None):
     from hydra import compose as hydra_compose, initialize_config_dir
+    from drivevla.navsim_devkit import ensure_navsim_on_path
 
+    ensure_navsim_on_path(navsim_tree)
     with initialize_config_dir(config_dir=str(PACKAGE / "config"), version_base=None):
         return hydra_compose(config_name="train", overrides=overrides)
 
@@ -27,8 +29,10 @@ def compose(overrides):
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--stride", type=int, default=1, help="use every N-th training sample")
+    parser.add_argument("--navsim-tree", choices=("1.1", "2.0"), default=None,
+                        help="select vendored NAVSIM devkit tree when computing NAVSIM stats")
     args, overrides = parser.parse_known_args()
-    cfg = compose(overrides)
+    cfg = compose(overrides, navsim_tree=args.navsim_tree)
     profile = Profile.from_config(cfg.profile)
     dataset = LOADERS[loader_name(cfg)](cfg, None, "train")
     deltas = []

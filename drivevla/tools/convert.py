@@ -45,21 +45,111 @@ def _stub_map_utils(datasets_path: str) -> None:
         sys.modules[name] = package
 
 
+def _install_mmcv_fallback_if_missing() -> None:
+    """Install a minimal stdlib mmcv shim when mmcv is absent (e.g. Python 3.10+/PyTorch 2.6).
+
+    The vendored `nuscenes_converter.py` only uses `dump`, `load`, `is_filepath`,
+    `check_file_exist`, `mkdir_or_exist`, and `track_iter_progress`.
+    """
+    try:
+        import mmcv  # noqa: F401
+        return
+    except ImportError:
+        pass
+
+    import json
+
+    shim = types.ModuleType("mmcv")
+
+    def _dump(obj, file, file_format=None, **kwargs):
+        path = Path(file)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fmt = file_format or path.suffix.lstrip(".").lower()
+        if fmt in ("pkl", "pickle"):
+            with path.open("wb") as stream:
+                pickle.dump(obj, stream, **kwargs)
+        elif fmt == "json":
+            with path.open("w", encoding="utf-8") as stream:
+                json.dump(obj, stream, **kwargs)
+        else:
+            raise ValueError(f"Unsupported mmcv fallback dump format: {fmt!r}")
+
+    def _load(file, file_format=None, **kwargs):
+        path = Path(file)
+        fmt = file_format or path.suffix.lstrip(".").lower()
+        if fmt in ("pkl", "pickle"):
+            with path.open("rb") as stream:
+                return pickle.load(stream, **kwargs)
+        if fmt == "json":
+            with path.open("r", encoding="utf-8") as stream:
+                return json.load(stream, **kwargs)
+        raise ValueError(f"Unsupported mmcv fallback load format: {fmt!r}")
+
+    def _check_file_exist(filename, msg_tmpl='file "{}" does not exist'):
+        if not os.path.isfile(filename):
+            raise FileNotFoundError(msg_tmpl.format(filename))
+
+    def _track_iter_progress(tasks, *_, **__):
+        try:
+            from tqdm import tqdm
+            return tqdm(tasks)
+        except ImportError:
+            return tasks
+
+    shim.dump = _dump
+    shim.load = _load
+    shim.is_filepath = lambda x: isinstance(x, (str, os.PathLike))
+    shim.check_file_exist = _check_file_exist
+    shim.mkdir_or_exist = lambda d: os.makedirs(os.path.expanduser(d), exist_ok=True)
+    shim.track_iter_progress = _track_iter_progress
+    sys.modules["mmcv"] = shim
+
+
+def _maybe_prepare_canbus_dir(rest: list) -> tuple:
+    """When `--allow-missing-canbus` is set and `<canbus>/can_bus` is absent (e.g. official v1.0-mini.tgz),
+    create an empty temporary `can_bus/` folder so `NuScenesCanBus` instantiates and `get_ego_status()`
+    gracefully falls back to zero ego status."""
+    allow_missing = "--allow-missing-canbus" in rest
+    cleaned = [item for item in rest if item != "--allow-missing-canbus"]
+    if not allow_missing:
+        return cleaned, None
+    canbus_idx = None
+    for idx, tok in enumerate(cleaned):
+        if tok == "--canbus" and idx + 1 < len(cleaned):
+            canbus_idx = idx + 1
+            break
+    if canbus_idx is None:
+        return cleaned, None
+    canbus_root = Path(cleaned[canbus_idx])
+    if (canbus_root / "can_bus").is_dir():
+        return cleaned, None
+    temp_dir = TemporaryDirectory(prefix="drivevla-empty-canbus-")
+    (Path(temp_dir.name) / "can_bus").mkdir(parents=True, exist_ok=True)
+    cleaned[canbus_idx] = temp_dir.name
+    return cleaned, temp_dir
+
+
 def nuscenes(args, rest) -> None:
-    if args.code:
-        code = os.path.abspath(args.code)
-        sys.path.insert(0, code)
-        converter = os.path.join(code, "tools", "data_converter", "nuscenes_converter.py")
-        datasets_path = os.path.join(code, "projects", "mmdet3d_plugin", "datasets")
-        for name in ("projects", "projects.mmdet3d_plugin", "projects.mmdet3d_plugin.datasets"):
-            package = types.ModuleType(name)
-            package.__path__ = [os.path.join(code, *name.split("."))]
-            sys.modules[name] = package
-    else:
-        converter = os.path.join(VENDOR, "nuscenes_converter.py")
-        _stub_map_utils(VENDOR)
-    sys.argv = ["nuscenes_converter.py", "nuscenes", *rest]
-    runpy.run_path(converter, run_name="__main__")
+    _install_mmcv_fallback_if_missing()
+    cleaned_rest, temp_canbus = _maybe_prepare_canbus_dir(list(rest))
+    try:
+        if args.code:
+            code = os.path.abspath(args.code)
+            sys.path.insert(0, code)
+            converter = os.path.join(code, "tools", "data_converter", "nuscenes_converter.py")
+            datasets_path = os.path.join(code, "projects", "mmdet3d_plugin", "datasets")
+            for name in ("projects", "projects.mmdet3d_plugin", "projects.mmdet3d_plugin.datasets"):
+                package = types.ModuleType(name)
+                package.__path__ = [os.path.join(code, *name.split("."))]
+                sys.modules[name] = package
+        else:
+            converter = os.path.join(VENDOR, "nuscenes_converter.py")
+            _stub_map_utils(VENDOR)
+        sys.argv = ["nuscenes_converter.py", "nuscenes", *cleaned_rest]
+        runpy.run_path(converter, run_name="__main__")
+    finally:
+        if temp_canbus is not None:
+            temp_canbus.cleanup()
 
 
 def vad(args, rest) -> None:

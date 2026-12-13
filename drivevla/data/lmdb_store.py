@@ -923,21 +923,43 @@ def pack_gz_cache_to_lmdb(
     overwrite: bool = False,
     cache_signature: Optional[Mapping[str, Any]] = None,
 ) -> Path:
-    """Pack a per-token ``.gz`` cache tree (e.g. NAVSIM or Waymo ``{features,targets}.gz``) into ``drivevla.lmdb``."""
+    """Pack a per-token ``.gz`` cache tree (generic ``{features,targets}.gz`` or NAVSIM
+    ``unidrivevla_sample_{feature,target}.gz``) into ``drivevla.lmdb``."""
     src_root = Path(gz_split_root).expanduser().resolve()
-    token_dirs = sorted(
-        p.parent
-        for p in src_root.rglob("features.gz")
-        if (p.parent / "targets.gz").is_file()
+    pair_candidates = (
+        ("features.gz", "targets.gz"),
+        ("unidrivevla_sample_feature.gz", "unidrivevla_sample_target.gz"),
     )
-    if not token_dirs:
-        raise FileNotFoundError(f"No features.gz/targets.gz token directories found under {src_root}")
+    token_entries: List[Tuple[Path, str, str]] = []
+    for feat_name, tgt_name in pair_candidates:
+        found = sorted(
+            (p.parent, feat_name, tgt_name)
+            for p in src_root.rglob(feat_name)
+            if (p.parent / tgt_name).is_file()
+        )
+        if found:
+            token_entries = found
+            break
+    if not token_entries:
+        raise FileNotFoundError(
+            f"No per-token .gz cache directories found under {src_root} "
+            f"(checked {[f'{a}/{b}' for a, b in pair_candidates]})"
+        )
 
-    sig = (
-        dict(cache_signature)
-        if cache_signature is not None
-        else build_cache_signature(source=source, split=split, schema=LMDB_SCHEMA)
-    )
+    if cache_signature is not None:
+        sig = dict(cache_signature)
+    elif str(source).lower() == "navsim":
+        sig = build_cache_signature(
+            source="navsim",
+            split=split,
+            frame="ego",
+            horizon=8,
+            pose_interval=0.5,
+            schema=LMDB_SCHEMA,
+        )
+    else:
+        sig = build_cache_signature(source=source, split=split, schema=LMDB_SCHEMA)
+
     with LMDBShardWriter(
         out_split_root,
         source=source,
@@ -946,11 +968,11 @@ def pack_gz_cache_to_lmdb(
         cache_signature=sig,
         overwrite=overwrite,
     ) as writer:
-        for idx, tok_dir in enumerate(token_dirs):
+        for idx, (tok_dir, feat_name, tgt_name) in enumerate(token_entries):
             token = tok_dir.name
             clip_id = tok_dir.parent.name if tok_dir.parent != src_root else ""
-            features = _load_gz_pickle(tok_dir / "features.gz")
-            targets = _load_gz_pickle(tok_dir / "targets.gz")
+            features = _load_gz_pickle(tok_dir / feat_name)
+            targets = _load_gz_pickle(tok_dir / tgt_name)
             eval_path = tok_dir / "eval.gz"
             eval_data = _load_gz_pickle(eval_path) if eval_path.is_file() else None
             img_map: Dict[str, bytes] = {}
