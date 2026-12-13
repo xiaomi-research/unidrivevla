@@ -260,7 +260,9 @@ def _config_check():
 
 def _compose_train(overrides):
     from hydra import compose, initialize_config_dir
+    from drivevla.navsim_devkit import ensure_navsim_on_path
 
+    ensure_navsim_on_path()
     with initialize_config_dir(config_dir=str(CONFIG_ROOT.resolve()), version_base=None,
                                job_name="check_gradient_reduction"):
         return compose(config_name="train", overrides=overrides)
