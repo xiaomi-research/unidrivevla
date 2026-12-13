@@ -235,7 +235,7 @@ class DeformableFeatureAggregation(BaseModule):
                 raise RuntimeError(
                     f"deformable sample fm {tuple(fm.shape)} grid {tuple(points_2d.shape)}"
                 )
-            features.append(torch.nn.functional.grid_sample(flat, points_2d))
+            features.append(torch.nn.functional.grid_sample(flat, points_2d, align_corners=False))
         features = torch.stack(features, dim=1)
         features = features.reshape(
             bs, num_cams, num_levels, -1, num_anchor, num_pts

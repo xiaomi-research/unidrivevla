@@ -27,8 +27,8 @@ DONE_FILE = "trainer_state.pt"
 
 
 def canonical(name: str) -> str:
-    """Parameter name without DDP and activation-checkpoint wrapper prefixes, as in DCP state dicts."""
-    name = name.replace("_checkpoint_wrapped_module.", "")
+    """Parameter name without DDP, compile, and activation-checkpoint wrapper prefixes, as in DCP state dicts."""
+    name = name.replace("_checkpoint_wrapped_module.", "").replace("_orig_mod.", "")
     return name[len("module."):] if name.startswith("module.") else name
 
 
@@ -81,7 +81,11 @@ def _prepare_safetensors_state(state_dict: Mapping[str, Any]) -> Dict[str, torch
             raise TypeError(f"safetensors state_dict entry {key!r} must be a torch.Tensor, got {type(value).__name__}")
         if value.is_complex():
             raise ValueError(f"safetensors does not support complex dtype {value.dtype} for {key!r}")
-        tensor = value.detach().cpu().contiguous()
+        tensor = value.detach()
+        if tensor.device.type != "cpu":
+            tensor = tensor.cpu()
+        if not tensor.is_contiguous():
+            tensor = tensor.contiguous()
         try:
             storage = tensor.untyped_storage()
             nbytes = int(storage.nbytes())
@@ -204,8 +208,80 @@ def load_model_checkpoint(
     return state, meta
 
 
+def _is_sharded_model(model: nn.Module) -> bool:
+    """Return True if any parameter or buffer is a DTensor / FSDP2 shard requiring collective gathering."""
+    try:
+        from torch.distributed.tensor import DTensor
+    except ImportError:
+        DTensor = None
+    for tensor in model.parameters():
+        if (DTensor is not None and isinstance(tensor, DTensor)) or hasattr(tensor, "full_tensor"):
+            return True
+    for tensor in model.buffers():
+        if (DTensor is not None and isinstance(tensor, DTensor)) or hasattr(tensor, "full_tensor"):
+            return True
+    return False
+
+
+def _dcp_writer_threads() -> int:
+    env_val = os.environ.get("DRIVEVLA_DCP_THREADS", "").strip()
+    if env_val.isdigit() and int(env_val) >= 1:
+        return int(env_val)
+    from drivevla.train.runtime_ops import available_cpu_count
+
+    return min(8, max(2, available_cpu_count()))
+
+
+def _make_dcp_writer(path: Path):
+    """Multi-threaded FileSystemWriter with larger staging copy-ahead for fast DCP saves."""
+    from torch.distributed.checkpoint.filesystem import FileSystemWriter
+
+    threads = _dcp_writer_threads()
+    sync_files = os.environ.get("DRIVEVLA_DCP_SYNC_FILES", "1").strip().lower() not in ("0", "false", "no")
+    try:
+        return FileSystemWriter(
+            str(path),
+            single_file_per_rank=(threads <= 1),
+            sync_files=sync_files,
+            thread_count=threads,
+            per_thread_copy_ahead=64_000_000,
+            overwrite=True,
+        )
+    except TypeError:
+        return FileSystemWriter(str(path))
+
+
 def export_model_state(model: nn.Module, *, save_frozen_params: bool = True) -> Dict[str, torch.Tensor]:
-    """Full, unsharded weights on rank 0 (CPU); empty dict elsewhere. Collective."""
+    """Full, unsharded weights on rank 0 (CPU); empty dict elsewhere. Collective for sharded models."""
+    if not _is_sharded_model(model):
+        import torch.distributed as dist
+
+        if dist.is_available() and dist.is_initialized() and dist.get_rank() != 0:
+            return {}
+        frozen: set[str] = set()
+        if not save_frozen_params:
+            frozen = {
+                canonical(name)
+                for name, p in model.named_parameters(remove_duplicate=False)
+                if not p.requires_grad
+            }
+        out: Dict[str, torch.Tensor] = {}
+        for raw_key, value in model.state_dict().items():
+            if not torch.is_tensor(value):
+                continue
+            key = canonical(raw_key)
+            if frozen and key in frozen:
+                continue
+            tensor = value.detach()
+            if tensor.device.type != "cpu":
+                tensor = tensor.cpu()
+            else:
+                tensor = tensor.clone()
+            if not tensor.is_contiguous():
+                tensor = tensor.contiguous()
+            out[key] = tensor
+        return out
+
     from torch.distributed.checkpoint.state_dict import StateDictOptions, get_model_state_dict
 
     return get_model_state_dict(
@@ -409,10 +485,13 @@ class ResumeCheckpointer:
         }
         state = training_state(model, optimizer, ema, save_frozen_params=bool(save_frozen_params))
         group = self._checkpoint_group()
+        storage_writer = _make_dcp_writer(path)
 
         if self.async_save:
             try:
-                future = dcp.async_save(state, checkpoint_id=str(path), process_group=group)
+                future = dcp.async_save(
+                    state, checkpoint_id=str(path), storage_writer=storage_writer, process_group=group
+                )
             except (Exception, CheckpointException) as exc:
                 from concurrent.futures import Future
 
@@ -422,7 +501,7 @@ class ResumeCheckpointer:
         else:
             error = None
             try:
-                dcp.save(state, checkpoint_id=str(path), process_group=group)
+                dcp.save(state, checkpoint_id=str(path), storage_writer=storage_writer, process_group=group)
             except (Exception, CheckpointException) as exc:
                 error = exc
             self._finish(path, extra, data_error=error)
@@ -490,10 +569,11 @@ class ResumeCheckpointer:
         saved_ema = ema if extra.get("ema") else None
         ignore_frozen = not extra.get("model_state_complete", False)
         state = training_state(model, optimizer, saved_ema, ignore_frozen_params=ignore_frozen)
-        metadata = FileSystemReader(str(path)).read_metadata()
+        reader = FileSystemReader(str(path))
+        metadata = reader.read_metadata()
         if "optim" in state:
             _prune_optimizer_slots(state["optim"], metadata.state_dict_metadata)
-        dcp.load(state, checkpoint_id=str(path), process_group=self._checkpoint_group())
+        dcp.load(state, storage_reader=reader, process_group=self._checkpoint_group())
         if ignore_frozen:
             for key, value in get_model_state_dict(model).items():
                 state["model"].setdefault(key, value)

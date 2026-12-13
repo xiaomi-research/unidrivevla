@@ -228,8 +228,8 @@ def resize_crop(size, final_hw, train_resize: Optional[float], train: bool):
     return scale, (new_w, new_h), (left, top, left + final_w, top + final_h)
 
 
-def load_bgr(path, height: int, width: int, image_augment=None, geometry=None, crop=None) -> np.ndarray:
-    """uint8: the head normalizes on the GPU, so the workers and the host-to-device copy move a quarter of float32."""
+def _load_bgr_view(path, height: int, width: int, image_augment=None, geometry=None, crop=None) -> np.ndarray:
+    """Decode, resize/crop, augment, and return an HWC BGR uint8 view without an extra contiguous copy."""
     if isinstance(path, np.ndarray):
         if path.dtype != np.uint8 or path.ndim != 3 or path.shape[2] != 3:
             raise ValueError("in-memory camera images must be RGB uint8 HxWx3 arrays")
@@ -247,7 +247,12 @@ def load_bgr(path, height: int, width: int, image_augment=None, geometry=None, c
         image = image.rotate(geometry["rotate"])
     if image_augment is not None:
         image = image_augment(image)
-    return np.ascontiguousarray(np.asarray(image)[:, :, ::-1])
+    return np.asarray(image)[:, :, ::-1]
+
+
+def load_bgr(path, height: int, width: int, image_augment=None, geometry=None, crop=None) -> np.ndarray:
+    """uint8: the head normalizes on the GPU, so the workers and the host-to-device copy move a quarter of float32."""
+    return np.ascontiguousarray(_load_bgr_view(path, height, width, image_augment, geometry, crop))
 
 
 def geometry_matrix(width: int, height: int, geometry) -> np.ndarray:
@@ -278,7 +283,9 @@ def camera_inputs(features: Dict, profile: Profile, image_augment=None, train: b
         order = features["camera_augmentation_order"]
         slots.sort(key=lambda slot: order.index(slot[1]))
     # Read and augment in source order when requested, but keep each image with its model slot and calibration.
-    views = [None] * len(slots)
+    img_buf = np.empty((len(slots), 3, height, width), dtype=np.uint8)
+    mats = [None] * len(slots)
+    focals = [0.0] * len(slots)
     for slot, view in slots:
         cam = by_view[view]
         intrinsic = np.array(cam["intrinsic"], dtype=np.float64)
@@ -293,13 +300,13 @@ def camera_inputs(features: Dict, profile: Profile, image_augment=None, train: b
         view_mat[:3, :3] = intrinsic
         projection = augment_mat @ view_mat @ np.linalg.inv(np.asarray(cam["sensor2ego"], dtype=np.float64))
         pixels = cam["image"] if "image" in cam else cam["path"]
-        image = load_bgr(pixels, height, width, image_augment, geometry, crop).transpose(2, 0, 1)
-        views[slot] = (image, projection, intrinsic[0, 0])
-    images, mats, focals = zip(*views)
+        img_buf[slot] = _load_bgr_view(pixels, height, width, image_augment, geometry, crop).transpose(2, 0, 1)
+        mats[slot] = projection
+        focals[slot] = intrinsic[0, 0]
     return {
-        "img": torch.from_numpy(np.stack(images)),
+        "img": torch.from_numpy(img_buf),
         "projection_mat": torch.from_numpy(np.stack(mats).astype(np.float32)),
-        "image_wh": torch.tensor([[width, height]] * len(views), dtype=torch.float32),
+        "image_wh": torch.tensor([[width, height]] * len(slots), dtype=torch.float32),
         "focal": torch.tensor(focals, dtype=torch.float32),
     }
 

@@ -21,7 +21,7 @@ except ImportError:
     DTensor = Replicate = Shard = None
 
 FP32_STATE = ("master", "exp_avg", "exp_avg_sq")
-CHUNK_NUMEL = 1 << 27  # elements per fused update: 512 MiB of fp32 gradient copies, few kernel launches
+CHUNK_NUMEL = 1 << 24  # elements per fused update: 64 MiB of fp32 gradient copies (cuts peak step VRAM by 448 MiB)
 
 
 class MasterAdamW(torch.optim.AdamW):
@@ -68,7 +68,8 @@ class MasterAdamW(torch.optim.AdamW):
                 states = [self.state[p] for p in chunk]
                 masters = [state.get("master", p) for p, state in zip(chunk, states)]
                 fused = masters[0].is_cuda  # one kernel for the whole update; foreach elsewhere
-                adamw(masters, [p.grad.float() for p in chunk], [s["exp_avg"] for s in states],
+                grads = [p.grad if p.grad.dtype == torch.float32 else p.grad.float() for p in chunk]
+                adamw(masters, grads, [s["exp_avg"] for s in states],
                       [s["exp_avg_sq"] for s in states], [], [s["step"] for s in states], foreach=not fused,
                       fused=fused, amsgrad=False, beta1=beta1, beta2=beta2, lr=group["lr"],
                       weight_decay=group["weight_decay"], eps=group["eps"], maximize=group["maximize"])

@@ -17,7 +17,7 @@ CHECKS = ("checkpoint", "resume", "master_adamw", "vqa", "task_schedule", "targe
           "gradient_reduction", "release_recipes", "release_sample_loss", "navsim_occ_loader", "navsim_scores",
           "coc_link", "peft_trainability", "lead_planning", "lead_flow_route", "lead_closedloop", "lead_entrypoints",
           "nuscenes_official_eval", "nusc_training_losses", "nuscenes_anchors", "nuscenes_rng", "review_fixes",
-          "garage_upgrades", "framework_merge", "navsim_vendored")
+          "garage_upgrades", "framework_merge", "navsim_vendored", "infra_optimizations")
 
 
 def main():

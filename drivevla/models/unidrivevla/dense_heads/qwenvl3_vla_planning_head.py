@@ -585,6 +585,10 @@ class QwenVL3APlanningHead(LeadPlanningMixin, nn.Module):
         self._cached_block_mask = None
         self._cached_block_mask_key = None
         self._cached_q_len_rounded = None
+        self._delta_stats_cache = {}
+        self._view_token_ids_py = None
+        self._nl_id = None
+        self._vision_prefix_cache = {}
         if compile_feature_fusion:
             # The compiled reduction rounds at different points from successive eager BF16 operations.
             self.adaptive_feature_fusion = torch.compile(
@@ -602,6 +606,7 @@ class QwenVL3APlanningHead(LeadPlanningMixin, nn.Module):
                 tokenizer.add_tokens(missing)
                 self.qwen3_vl_with_expert.qwen3_vl.resize_token_embeddings(len(tokenizer))
             ids = [tokenizer.convert_tokens_to_ids(token) for token in self.view_token_str_list]
+            self._view_token_ids_py = [int(v) for v in ids]
             self.view_token_ids = torch.tensor(ids, dtype=torch.long, device=device)
         return self.view_token_ids.to(device)
 
@@ -848,14 +853,30 @@ class QwenVL3APlanningHead(LeadPlanningMixin, nn.Module):
         t = t * 0.999 + 0.001
         return t.to(dtype=torch.float32, device=device)
 
+    def _delta_stats(self, device: torch.device, dtype: torch.dtype):
+        cache = getattr(self, "_delta_stats_cache", None)
+        if cache is None:
+            cache = {}
+            self._delta_stats_cache = cache
+        mean_key = tuple(float(v) for v in self.delta_mean)
+        std_key = tuple(float(v) for v in self.delta_std)
+        key = (device, dtype, mean_key, std_key)
+        cached = cache.get(key)
+        if cached is None:
+            mu = torch.tensor(self.delta_mean, device=device, dtype=dtype)
+            std = torch.tensor(self.delta_std, device=device, dtype=dtype)
+            cached = (mu, std)
+            if len(cache) >= 16:
+                cache.clear()
+            cache[key] = cached
+        return cached
+
     def norm_delta(self, delta_meter: torch.Tensor) -> torch.Tensor:
-        mu = torch.tensor(self.delta_mean, device=delta_meter.device, dtype=delta_meter.dtype)
-        std = torch.tensor(self.delta_std, device=delta_meter.device, dtype=delta_meter.dtype)
+        mu, std = self._delta_stats(delta_meter.device, delta_meter.dtype)
         return (delta_meter - mu) / (std + 1e-6)
 
     def denorm_delta(self, delta_norm: torch.Tensor) -> torch.Tensor:
-        mu = torch.tensor(self.delta_mean, device=delta_norm.device, dtype=delta_norm.dtype)
-        std = torch.tensor(self.delta_std, device=delta_norm.device, dtype=delta_norm.dtype)
+        mu, std = self._delta_stats(delta_norm.device, delta_norm.dtype)
         return delta_norm * (std + 1e-6) + mu
 
     def embed_perception(
@@ -990,8 +1011,8 @@ class QwenVL3APlanningHead(LeadPlanningMixin, nn.Module):
                 projected_features.append(feat)
 
         if all_image_grids is not None and len(all_image_grids) > 0:
-            h_grid = int(all_image_grids[0, 1].item())
-            w_grid = int(all_image_grids[0, 2].item())
+            grid0 = all_image_grids[0].tolist()
+            h_grid, w_grid = int(grid0[1]), int(grid0[2])
             num_views = getattr(self, "_num_views", 6)
 
             for ds_feat in projected_features:
@@ -1092,8 +1113,8 @@ class QwenVL3APlanningHead(LeadPlanningMixin, nn.Module):
                 feat_for_depth = prefix_out[image_mask]
 
             if feat_for_depth is not None and all_image_grids is not None and len(all_image_grids) > 0:
-                h_grid = int(all_image_grids[0, 1].item())
-                w_grid = int(all_image_grids[0, 2].item())
+                grid0 = all_image_grids[0].tolist()
+                h_grid, w_grid = int(grid0[1]), int(grid0[2])
                 merge_size = 2
                 h_ds, w_ds = h_grid // merge_size, w_grid // merge_size
                 expected_tokens = bsz * 6 * h_ds * w_ds
@@ -1390,11 +1411,18 @@ class QwenVL3APlanningHead(LeadPlanningMixin, nn.Module):
         vision_start_id = self.qwen3_vl_with_expert.qwen3_vl.config.vision_start_token_id
         vision_end_id = self.qwen3_vl_with_expert.qwen3_vl.config.vision_end_token_id
         image_token_id = self.qwen3_vl_with_expert.qwen3_vl.config.image_token_id
-        nl_id = self.qwen3_vl_with_expert.processor.tokenizer.encode("\n", add_special_tokens=False)[0]
+        nl_id = getattr(self, "_nl_id", None)
+        if nl_id is None:
+            nl_id = tokenizer.encode("\n", add_special_tokens=False)[0]
+            self._nl_id = nl_id
 
         bs = images_tensor.shape[0]
         num_views_per_sample = getattr(self, "_num_views", images_tensor.shape[1])
         view_token_ids = self._get_view_token_ids(device)
+        view_ids_py = getattr(self, "_view_token_ids_py", None)
+        if view_ids_py is None or len(view_ids_py) != len(view_token_ids):
+            view_ids_py = [int(v) for v in view_token_ids.tolist()]
+            self._view_token_ids_py = view_ids_py
 
         prefix_input_ids_list = []
         vision_prefix_lens = []
@@ -1402,22 +1430,41 @@ class QwenVL3APlanningHead(LeadPlanningMixin, nn.Module):
         FIXED_PREFIX_MAX_LEN = self.prefix_max_len if self.prefix_max_len is not None else (
             5600 if num_views_per_sample > 6 else 3740)
 
+        vision_cache = getattr(self, "_vision_prefix_cache", None)
+        if vision_cache is None:
+            vision_cache = {}
+            self._vision_prefix_cache = vision_cache
+
         for b_idx in range(bs):
-            sample_input_ids = []
+            sample_lens = tuple(
+                int(feature_lens[b_idx * num_views_per_sample + v_idx])
+                for v_idx in range(num_views_per_sample)
+            )
+            vkey = (
+                tuple(view_ids_py[:num_views_per_sample]),
+                sample_lens,
+                nl_id,
+                vision_start_id,
+                image_token_id,
+                vision_end_id,
+                device,
+            )
+            vision_ids = vision_cache.get(vkey)
+            if vision_ids is None:
+                raw_vision = []
+                for v_idx, img_len in enumerate(sample_lens):
+                    raw_vision.extend([view_ids_py[v_idx], nl_id, vision_start_id])
+                    raw_vision.extend([image_token_id] * img_len)
+                    raw_vision.extend([vision_end_id, nl_id])
+                vision_ids = torch.tensor(raw_vision, dtype=torch.long, device=device)
+                if len(vision_cache) >= 16:
+                    vision_cache.clear()
+                vision_cache[vkey] = vision_ids
 
-            for v_idx in range(num_views_per_sample):
-                img_len = feature_lens[b_idx * num_views_per_sample + v_idx]
-                ids = [view_token_ids[v_idx].item(), nl_id, vision_start_id] + \
-                    [image_token_id] * img_len + \
-                    [vision_end_id, nl_id]
-                sample_input_ids.extend(ids)
-
-            vision_prefix_lens.append(len(sample_input_ids))
+            vision_prefix_lens.append(int(vision_ids.shape[0]))
             prompt_mask = batch.tokenized_prompt_mask[b_idx].bool()
-            prompt_ids = batch.tokenized_prompt[b_idx][prompt_mask].tolist()
-            sample_input_ids.extend(prompt_ids)
-
-            prefix_input_ids_list.append(torch.tensor(sample_input_ids, dtype=torch.long, device=device))
+            prompt_ids_gpu = batch.tokenized_prompt[b_idx][prompt_mask].to(device=device, dtype=torch.long)
+            prefix_input_ids_list.append(torch.cat([vision_ids, prompt_ids_gpu], dim=0))
 
         prompt_lens_list = [ids.shape[0] for ids in prefix_input_ids_list]
         if not FIXED_PREFIX_MAX_LEN:  # 0: no fixed length, pad to the batch's longest prefix only
@@ -1478,9 +1525,9 @@ class QwenVL3APlanningHead(LeadPlanningMixin, nn.Module):
 
         image_mask = (prefix_input_ids == image_token_id)
 
-        if image_mask.sum() != image_features.shape[0]:
-            target_count = image_mask.sum()
-            current_count = image_features.shape[0]
+        target_count = int(image_mask.sum().item())
+        current_count = image_features.shape[0]
+        if target_count != current_count:
             if current_count > target_count:
                 image_features = image_features[:target_count]
             else:
@@ -2807,7 +2854,7 @@ class QwenVL3APlanningHead(LeadPlanningMixin, nn.Module):
             if route_noise is None:
                 route_noise = self._lead_flow_sample_noise((bsz, N_ROUTE, 1), device, seed_offset=0)
             r_t = route_noise.to(device=device, dtype=torch.float32)
-            while time_tensor >= -dt_val / 2:
+            for _ in range(int(num_steps)):
                 expanded_time = time_tensor.expand(bsz)
                 v_r, v_t = self._denoise_lead_joint_step(
                     cached_pad_masks, past_key_values, r_t.to(dtype), x_t.to(dtype),
@@ -2830,7 +2877,7 @@ class QwenVL3APlanningHead(LeadPlanningMixin, nn.Module):
             max_perception_pos = max_perception_pos + N_STABLE
 
         if not getattr(self, "lead_route_flow", False):
-            while time_tensor >= -dt_val / 2:
+            for _ in range(int(num_steps)):
                 expanded_time = time_tensor.expand(bsz)
                 v_t = self._denoise_step(
                     batch, cached_pad_masks, past_key_values, x_t.to(dtype), expanded_time.to(dtype),

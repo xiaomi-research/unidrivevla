@@ -519,7 +519,7 @@ class Trainer:
                     sync = self.micro % args.grad_accum == 0
                     with gradient_sync(model, sync):
                         offload = device.type == "cuda" and args.offload_saved_tensors
-                        with torch.autograd.graph.save_on_cpu() if offload else contextlib.nullcontext():
+                        with torch.autograd.graph.save_on_cpu(pin_memory=True) if offload else contextlib.nullcontext():
                             out = model(features, targets, tokens)
                             loss = out.loss
                         (loss / args.grad_accum).backward()
@@ -544,9 +544,16 @@ class Trainer:
                     watchdog.heartbeat(step=self.global_step, phase="opt_step")
                     if self.global_step % args.log_every == 0:
                         self.log_train(epoch, out, loss, grad_norm, window, batches)
+                    hit_max_steps = bool(args.max_steps and self.global_step >= args.max_steps)
                     if args.save_every_n_steps and self.global_step % args.save_every_n_steps == 0:
-                        self.save_resume(epoch, self.batch_in_epoch)
-                    if args.max_steps and self.global_step >= args.max_steps:
+                        # Avoid duplicate mid-epoch + end-of-epoch DCP resume saves at the exact same global_step.
+                        exact_mid_stop = hit_max_steps and self.batch_in_epoch < len(self.train_loader) and args.exact_resume
+                        end_of_epoch_next = (not args.exact_resume) and (
+                            hit_max_steps or self.batch_in_epoch >= len(self.train_loader)
+                        )
+                        if exact_mid_stop or not end_of_epoch_next:
+                            self.save_resume(epoch, self.batch_in_epoch)
+                    if hit_max_steps:
                         stop = True
                         break
             train_loss = self.ctx.all_reduce_mean(loss_sum / max(loss_count, 1)).item()
@@ -729,7 +736,10 @@ class Trainer:
     def copy_ckpt(self, src: Path, dst: Path) -> None:
         tmp = dst.with_name(f".{dst.name}.{os.getpid()}.tmp")
         try:
-            shutil.copyfile(src, tmp)
+            try:
+                os.link(src, tmp)
+            except OSError:
+                shutil.copyfile(src, tmp)
             os.replace(str(tmp), str(dst))
         finally:
             if tmp.exists():
