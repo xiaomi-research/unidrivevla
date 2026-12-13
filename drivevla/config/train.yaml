@@ -1,0 +1,123 @@
+# torchrun train.py data=navsim|nuscenes|b2d [overrides]
+hydra:
+  run:
+    dir: ${output_dir}
+  output_subdir: code/hydra/${oc.env:UNIDRIVE_INVOCATION_ID,manual}
+  searchpath:                           # NAVSIM's configs, for data=navsim
+    - pkg://navsim.planning.script.config.common
+    - pkg://navsim.planning.script.config.training
+  job:
+    chdir: false
+
+defaults:
+  - agent: unidrivevla
+  - vqa: disabled                       # combined matches main's AR hook; alternate is an explicit schedule ablation
+  # The base stays before the selected dataset and stage; explicit CLI value overrides still apply last.
+  - _self_
+  - data: navsim
+  - stage: stage1                       # stage=stage2: the official second stage (config/stage/stage2.yaml)
+
+# A new default directory per invocation; pass experiment_name=<existing-run> to resume.
+experiment_name: unidrivevla_${data_loader}_${oc.env:UNIDRIVE_RUN_MODE,train}_${oc.env:UNIDRIVE_RUN_ID,manual}
+output_dir: ${oc.env:UNIDRIVE_EXP_ROOT,/data/yongkangli/UniDriveVLA/exp}/${experiment_name}
+seed: 0
+
+train:
+  strategy: ddp
+  precision: ${oc.select:agent.profile.train_precision,native}  # saved legacy metadata retains native module dtypes
+  replicate_frozen: [head.qwen3_vl_with_expert.qwen3_vl]
+  fsdp_wrap_modules: [Qwen3VLTextDecoderLayer]
+  compile: false
+  offload_saved_tensors: false
+  ddp_find_unused_parameters: true
+  ddp_reduce_dtype: ${oc.select:agent.profile.ddp_reduce_dtype,auto}  # DDP only; native profiles match main BF16 communication
+  ddp_cast_frozen_parameters: ${oc.select:agent.profile.ddp_cast_frozen_parameters,false}
+  save_frozen_params: true             # UniDriveVLA exports full weights; set false to skip frozen VLM parameters
+  grad_clip: 1.0                       # main's default DeepSpeed JSON; its MMCV clipping hook is bypassed
+  # the official recipes' batch (8 GPUs x 4 x 4 accumulation steps), which their lr and warmup are tuned for:
+  # grad_accum = global_batch / (batch_size x GPUs). 0 uses grad_accum
+  global_batch: 128
+  grad_accum: 1
+  max_steps: 0                          # > 0 stops early (smoke runs)
+  skip_validation: false
+  log_every: 10
+  save_every_n_steps: 0                 # optimizer-step interval; exact recovery also saves at epoch boundaries
+  async_save: false                     # background DCP async_save (set true for non-blocking step checkpoints)
+  resume: false                         # existing output requires a complete checkpoint; resume keeps old Hydra provenance
+  exact_resume: false                   # deterministic recovery; requires planning/VQA num_workers=0 and same config/world
+  top_k: 3
+  keep_last_n_resume: 1                 # retain only the latest N large DCP optimizer resume dirs
+  keep_last_n_epoch_ckpts: 0            # > 0 retains the latest N lightweight model-only epoch ckpts (for Model Soup)
+  step_watchdog_timeout_s: 0.0          # > 0 dumps all thread tracebacks if a rank stalls past this timeout (seconds)
+
+dataloader:
+  eval_batch_size: 1                    # main evaluates one frame per temporal slot, independently of train batch
+  # sources with frame order (nuScenes, Bench2Drive) feed each batch slot consecutive frames of a sequence cut into
+  # this many parts, as the official GroupInBatchSampler; 0 shuffles frames
+  sequence_split: 2
+  params:
+    batch_size: 4                       # official micro-batch; override to 1 for a 24 GB smoke run
+    num_workers: 4
+    pin_memory: true
+    prefetch_factor: 2
+
+plugins: []                             # augment: per dataset, in data/*.yaml
+monitor:
+  wandb: disabled
+  project: drivevla
+
+evaluator:
+  name: null                            # navsim | nuscenes | b2d | nuscenes_official | nuscenes_official_motion | physicalai | lead | neuroncap | alpasim | hugsim | navsafe | odyssey | lead_closedloop | b2d_closedloop
+  every_n_epochs: 0
+  on_end: true
+  navsim:
+    final_in_process: false             # true runs distributed multi-GPU generate() + CPU replay for final eval
+  neuroncap: &closedloop_eval           # external official simulator argv and its metrics; enable explicitly
+    simulator_command: []
+    simulator_commands: []              # optional ordered scene argv lists; exclusive with simulator_command
+    episode_result_files: []            # multi-command plan requires one fresh artifact per command
+    aggregate_command: []               # invoke the official benchmark aggregator; never invent unofficial scores
+    aggregate_cwd: null
+    aggregate_timeout_s: 3600
+    simulator_cwd: null
+    simulator_env: {}
+    simulator_timeout_s: 3600
+    result_file: metrics.json
+    metrics: {}
+    policy_owned_by_simulator: false
+    policy_startup_timeout_s: 300
+    policy_host: 127.0.0.1
+    policy_port: null
+    policy_profile: null
+    policy_device: null
+    policy_env: {}
+    policy_overrides: []
+    readiness: null
+  alpasim:
+    <<: *closedloop_eval
+    result_file: aggregate/metrics_results.txt
+    rectify_config: null
+  hugsim:
+    <<: *closedloop_eval
+    policy_owned_by_simulator: true     # HUGSIM starts its own FIFO client per episode via scripts/infer/run_hugsim.sh
+    simulator_base_config: null         # official HUGSIM base YAML, copied with this run's policy launcher/output path
+    result_file: hugsim_ltf/*/eval.json
+  navsafe:
+    <<: *closedloop_eval
+    policy_owned_by_simulator: true
+    result_file: metrics.json
+  lead_closedloop:
+    <<: *closedloop_eval
+    policy_owned_by_simulator: false
+    policy_port: 9001
+    rpc_timeout_s: 60.0
+    result_file: checkpoint_endpoint.json
+  b2d_closedloop:
+    <<: *closedloop_eval
+    policy_owned_by_simulator: true
+    result_file: leaderboard_results.json
+  odyssey:
+    simulator_command: []
+    simulator_env: {}
+    result_file: metrics.json
+    metrics: {}

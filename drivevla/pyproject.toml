@@ -1,0 +1,93 @@
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "drivevla"
+version = "0.1.0"
+description = "DriveVLA: native PyTorch multi-source VLA driving framework with UniDriveVLA and benchmark adapters."
+readme = "README.md"
+requires-python = ">=3.9"
+# torch / torchvision are pinned exactly in requirements.txt (2.6.0+cu124, 0.21.0+cu124).
+# A local version satisfies >= but not ==, so these floors do not replace a CUDA build.
+dependencies = [
+    "torch>=2.6.0",
+    "torchvision>=0.21.0",
+    "transformers==4.57.6",
+    "peft==0.17.1",
+    "accelerate==1.10.1",
+    "hydra-core==1.2.0",
+    "omegaconf==2.3.1",
+    "numpy==1.26.4",
+    "einops==0.8.2",
+    "timm==1.0.29",
+    "safetensors==0.7.0",
+    "qwen-vl-utils==0.0.14",
+    "opencv-python-headless==4.11.0.86",
+    "pillow==11.3.0",
+    "shapely==2.0.7",
+    "scipy==1.13.1",
+    "scikit-learn==1.6.1",
+    "scikit-image==0.24.0",
+    "pyquaternion==0.9.9",
+    "packaging==26.3",
+    "tqdm==4.70.0",
+]
+
+[project.optional-dependencies]
+lead = ["imgaug==0.4.0"]
+flash = ["flash-attn==2.7.4.post1"]
+data = [
+    "mmcv==1.7.2",
+    "nuscenes-devkit==1.1.10",
+]
+
+[project.scripts]
+drivevla = "drivevla.cli:main"
+
+[tool.setuptools]
+package-dir = { "drivevla" = "." }
+packages = [
+    "drivevla",
+    "drivevla.adapters",
+    "drivevla.closedloop",
+    "drivevla.config",
+    "drivevla.data",
+    "drivevla.distributed",
+    "drivevla.eval",
+    "drivevla.models",
+    "drivevla.models.core",
+    "drivevla.models.losses",
+    "drivevla.models.models",
+    "drivevla.models.models.detection3d",
+    "drivevla.models.models.ego",
+    "drivevla.models.models.map",
+    "drivevla.models.models.motion",
+    "drivevla.models.ops",
+    "drivevla.models.unidrivevla",
+    "drivevla.models.unidrivevla.dense_heads",
+    "drivevla.models.unidrivevla.vae",
+    "drivevla.tools",
+    "drivevla.tools.data_converter",
+    "drivevla.train",
+    "drivevla.vis",
+]
+include-package-data = true
+
+[tool.setuptools.package-data]
+drivevla = [
+    "config/*.yaml",
+    "config/*/*.yaml",
+    "references/*.tar.gz",
+    "references/*.json",
+    "models/ops/setup.py",
+    "models/ops/src/*.cpp",
+    "models/ops/src/*.cu",
+    "tools/data_converter/*.py",
+    "tools/data_converter/map_utils/*.py",
+    "scripts/train/*.sh",
+    "scripts/infer/*.sh",
+    "scripts/infer/unidrivevla_lead_agent.py",
+    "tools/*.py",
+    "docs/*.md",
+]
