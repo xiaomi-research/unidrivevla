@@ -151,7 +151,19 @@ class Trainer:
         self.ctx = DistributedContext(self.args.nccl_timeout)
         self.args.validate(self.ctx.world_size)
         if self.args.exact_resume:
-            torch.use_deterministic_algorithms(True)
+            warn_only = False
+            if self.ctx.device.type == "cuda":
+                try:
+                    from drivevla.models.models.blocks import DAF as _deform_fn
+                except Exception:
+                    _deform_fn = None
+                if _deform_fn is None:
+                    warn_only = True
+                    logger.warning(
+                        "deformable_aggregation_ext is unavailable on CUDA; using "
+                        "torch.use_deterministic_algorithms(True, warn_only=True) for grid_sample fallback"
+                    )
+            torch.use_deterministic_algorithms(True, warn_only=warn_only)
             if self.ctx.device.type == "cuda":
                 torch.backends.cudnn.deterministic = True
                 torch.backends.cudnn.benchmark = False

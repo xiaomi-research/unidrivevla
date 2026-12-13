@@ -9,6 +9,7 @@ dtype together with their neighbours.
 
 import inspect
 import logging
+import os
 from dataclasses import dataclass, is_dataclass
 from collections.abc import Mapping
 from typing import Dict, Iterable, List, Optional, Set
@@ -359,7 +360,7 @@ def parallelize(model: nn.Module, args, ctx, *, inference: bool = False) -> nn.M
             )
         return wrapper
 
-    from torch.distributed.fsdp import MixedPrecisionPolicy
+    from torch.distributed.fsdp import CPUOffloadPolicy, MixedPrecisionPolicy
 
     mesh = ctx.build_mesh(args.hsdp_shard_size)
     compute = DTYPES[args.precision]
@@ -367,18 +368,22 @@ def parallelize(model: nn.Module, args, ctx, *, inference: bool = False) -> nn.M
     block_policy = MixedPrecisionPolicy(param_dtype=param_dtype, reduce_dtype=torch.float32)
     # Model inputs keep their dtype; the model casts them to its parameter dtype itself.
     root_policy = MixedPrecisionPolicy(param_dtype=param_dtype, reduce_dtype=torch.float32, cast_forward_inputs=False)
+    cpu_offload = os.environ.get("DRIVEVLA_FSDP_CPU_OFFLOAD", "").strip().lower() in ("1", "true", "yes")
+    offload_kwargs = {"offload_policy": CPUOffloadPolicy(pin_memory=True)} if cpu_offload else {}
     depth = module_depth(model)
     for block in sorted((b for run in runs for b in run), key=lambda m: depth.get(id(m), 0), reverse=True):
-        shard(block, replicated, mesh=mesh, reshard_after_forward=args.reshard_after_forward, mp_policy=block_policy)
-    shard(model, replicated, mesh=mesh, reshard_after_forward=args.reshard_after_forward, mp_policy=root_policy)
+        shard(block, replicated, mesh=mesh, reshard_after_forward=args.reshard_after_forward,
+              mp_policy=block_policy, **offload_kwargs)
+    shard(model, replicated, mesh=mesh, reshard_after_forward=args.reshard_after_forward,
+          mp_policy=root_policy, **offload_kwargs)
     edges = set_prefetch(runs, args.prefetch_distance)
     if ctx.device.type == "cuda":
         torch.cuda.empty_cache()
     if ctx.is_main:
         logger.info(
-            "parallel=fsdp2 mesh=%s precision=%s reshard_after_forward=%s blocks=%d prefetch_edges=%d "
+            "parallel=fsdp2 mesh=%s precision=%s reshard_after_forward=%s cpu_offload=%s blocks=%d prefetch_edges=%d "
             "compiled_blocks=%d activation_checkpointing=%d replicated_frozen=%.2fGiB",
-            tuple(mesh.shape), args.precision, args.reshard_after_forward, nblocks, edges,
+            tuple(mesh.shape), args.precision, args.reshard_after_forward, cpu_offload, nblocks, edges,
             ncompiled, wrapped_ac, replicated_gib,
         )
     return model

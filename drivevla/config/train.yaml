@@ -26,7 +26,7 @@ train:
   strategy: ddp
   precision: ${oc.select:agent.profile.train_precision,native}  # saved legacy metadata retains native module dtypes
   replicate_frozen: [head.qwen3_vl_with_expert.qwen3_vl]
-  fsdp_wrap_modules: [Qwen3VLTextDecoderLayer]
+  fsdp_wrap_modules: [Qwen3VLTextMLP, Qwen3VLVisionBlock]
   compile: false
   offload_saved_tensors: false
   ddp_find_unused_parameters: true
