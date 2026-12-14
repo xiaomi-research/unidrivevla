@@ -1655,9 +1655,9 @@ def check_cli_preflight_and_navsim_options():
     assert "navsim_vendored" in run_checks.CHECKS
     assert (PACKAGE / "tests" / "check_navsim_vendored.py").is_file()
     readme_text = (PACKAGE.parent / "README.md").read_text(encoding="utf-8")
-    assert "drivevla/README.md" in readme_text and "drivevla/docs/ROADMAP.md" in readme_text
+    assert "drivevla/README.md" in readme_text
     assert "unidrivevla/README.md" not in readme_text and "unidrivevla/docs/ROADMAP.md" not in readme_text
-    assert (PACKAGE / "README.md").is_file() and (PACKAGE / "docs" / "ROADMAP.md").is_file()
+    assert (PACKAGE / "README.md").is_file()
     score_src = (PACKAGE / "tools" / "score_navsim.py").read_text(encoding="utf-8")
     assert "--preflight-only" in score_src
     train_yaml_text = (PACKAGE / "config" / "train.yaml").read_text(encoding="utf-8")

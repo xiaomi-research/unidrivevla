@@ -6,7 +6,7 @@
 
 当前边界：nuScenes / Bench2Drive 的原生 LiDAR 输入、head 配置和开环 metric helper 有 main 对照；小规模真实样本检查不代表完整训练。多 profile、PhysicalAI-AV、LEAD 是本仓新训练路径；NeuroNCAP / HUGSIM 是已实现协议客户端的闭环评测系统，不是数据集。合成 CPU fixture 不代表许可数据转换、完整训练、闭环 rollout 或官方分数通过。
 
-`quirk-fix` 的实验命令见本页的 nuScenes upstream、Bench2Drive、NAVSIM occupancy 和 LEAD 小节。历史检查的源码版本和范围见 [验收记录](docs/ACCEPTANCE.md)。
+`quirk-fix` 的实验命令见本页的 nuScenes upstream、Bench2Drive、NAVSIM occupancy 和 LEAD 小节。
 
 | 能力 | 当前实现 | 尚未验收 |
 |---|---|---|

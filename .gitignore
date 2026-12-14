@@ -1,6 +1,7 @@
 __pycache__/
 .pytest_cache/
 .codex-tasks/
+.local_docs/
 *.py[cod]
 drivevla/*.egg-info/
 drivevla/build/

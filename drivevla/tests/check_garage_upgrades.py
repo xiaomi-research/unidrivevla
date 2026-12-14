@@ -446,7 +446,7 @@ def check_a5_plausibility():
         assert json.loads(report_path.read_text(encoding="utf-8")) == bad_res["stats"]
 
 
-# --------------------------------------------------------------------------- A6: verify_fast_paths, local_mirror, research_logs
+# --------------------------------------------------------------------------- A6: verify_fast_paths, local_mirror
 
 def check_a6_infra():
     import torch
@@ -487,12 +487,6 @@ def check_a6_infra():
         (src_dir / "a.txt").write_text("abc", encoding="utf-8")
         m_dir = mirror_to_local(src_dir, mirror_root)
         assert (m_dir / "a.txt").read_text(encoding="utf-8") == "abc"
-
-    logs_doc = PACKAGE / "docs" / "research_logs.md"
-    assert logs_doc.is_file(), f"missing {logs_doc}"
-    text = logs_doc.read_text(encoding="utf-8")
-    for tag in ("Adopted", "Dropped", "Neutral", "Open"):
-        assert tag in text
 
 
 # --------------------------------------------------------------------------- B1-B4: Core PyTorch mechanics
