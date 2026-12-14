@@ -19,6 +19,9 @@ except ImportError:  # torch without FSDP2: no module holds gathered parameters
     FSDPModule = ()
 
 
+EMA_CHUNK_NUMEL = 1 << 24  # 64 MiB of fp32 parameter copies per chunk (matches MasterAdamW)
+
+
 def local(tensor: torch.Tensor) -> torch.Tensor:
     return tensor.to_local() if hasattr(tensor, "to_local") else tensor
 
@@ -36,9 +39,30 @@ class EMA:
             self.shadow: List[torch.Tensor] = [p.detach().float().clone() for p in self.params]
         self.average = get_ema_multi_avg_fn(decay)
         self.held: List[torch.Tensor] = []
+        self._chunks: List[List[int]] = []
+        chunk: List[int] = []
+        numel = 0
+        for idx, p in enumerate(self.params):
+            if chunk and numel >= EMA_CHUNK_NUMEL:
+                self._chunks.append(chunk)
+                chunk, numel = [], 0
+            chunk.append(idx)
+            numel += int(local(p).numel())
+        if chunk:
+            self._chunks.append(chunk)
 
     def update(self) -> None:
-        self.average([local(s) for s in self.shadow], [local(p).float() for p in self.params], None)
+        chunks = getattr(self, "_chunks", None)
+        if not chunks:
+            if not self.params:
+                return
+            chunks = [list(range(len(self.params)))]
+        for indices in chunks:
+            self.average(
+                [local(self.shadow[i]) for i in indices],
+                [local(self.params[i]).float() for i in indices],
+                None,
+            )
 
     @torch.no_grad()
     def reset(self) -> None:

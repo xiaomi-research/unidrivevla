@@ -117,6 +117,47 @@ class PolicyRuntime:
             else:
                 self._ring.reset()
 
+    def warmup(self) -> None:
+        """Run one dummy inference pass to warm up CUDA kernels / compiled graphs, then reset all temporal state."""
+        height, width = self.profile.image_hw
+        intrinsic = np.array([[500.0, 0.0, width * 0.5], [0.0, 500.0, height * 0.5], [0.0, 0.0, 1.0]], dtype=np.float64)
+        eye4 = np.eye(4, dtype=np.float64)
+        dummy_img = np.zeros((height, width, 3), dtype=np.uint8)
+        cameras = {
+            view: {"image": dummy_img, "intrinsic": intrinsic, "sensor2ego": eye4}
+            for view in self.profile.cameras
+        }
+        cmd = self.profile.commands[0]
+        is_lead = getattr(self.profile, "prompt_style", None) == "lead"
+        try:
+            if is_lead:
+                self.predict(
+                    cameras,
+                    eye4,
+                    0.0,
+                    cmd,
+                    ego_status=np.zeros(len(self.profile.status_layout), dtype=np.float32),
+                    target_point_previous=np.zeros(2, dtype=np.float32),
+                    target_point=np.zeros(2, dtype=np.float32),
+                    target_point_next=np.zeros(2, dtype=np.float32),
+                )
+            else:
+                self.predict(
+                    cameras,
+                    eye4,
+                    0.0,
+                    cmd,
+                    ego_velocity=np.zeros(3, dtype=np.float32),
+                    ego_acceleration=np.zeros(3, dtype=np.float32),
+                    ego_angular_velocity=np.zeros(3, dtype=np.float32),
+                    ego_steer=0.0,
+                    native_to_ego=eye4 if getattr(self.profile, "frame", "ego") == "lidar" else None,
+                )
+            if self.device.type == "cuda":
+                torch.cuda.synchronize(self.device)
+        finally:
+            self.reset()
+
     def predict(self, cameras, ego2global, timestamp, command, ego_velocity=None, ego_acceleration=None,
                 ego_angular_velocity=None, ego_steer=float("nan"), native_to_ego=None, history_trajectory=None,
                 return_detections=False, **lead_inputs):
@@ -226,12 +267,13 @@ class PolicyRuntime:
             features["cameras"].append({"view": view, "image": image, "intrinsic": intrinsic,
                                         "sensor2ego": sensor2ego, "size": image.shape[1::-1]})
         tensors, _ = prepare_sample(features, {}, self.profile)
-        batch = {key: value.unsqueeze(0).to(self.device) for key, value in tensors.items()
+        batch = {key: value.unsqueeze(0).to(self.device, non_blocking=True) for key, value in tensors.items()
                  if torch.is_tensor(value)}
         if "img_metas" in tensors:
             batch["img_metas"] = [tensors["img_metas"]]
         batch["coordinate_frame"] = [frame]
-        batch["native_to_ego"] = tensors["native_to_ego"].unsqueeze(0).to(self.device)
+        if "native_to_ego" not in batch:
+            batch["native_to_ego"] = tensors["native_to_ego"].unsqueeze(0).to(self.device, non_blocking=True)
         return batch
 
 

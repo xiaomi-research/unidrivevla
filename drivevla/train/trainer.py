@@ -621,24 +621,25 @@ class Trainer:
     def ckpt_suffixes(self):
         return ["", EMA_SUFFIX] if self.ema is not None else [""]
 
-    @torch.no_grad()
     def validate(self) -> float:
+        from drivevla.adapters import eval_inference_context
         from drivevla.distributed.parallelize import check_eval_loader
 
         check_eval_loader(self.model, self.val_loader, self.ctx)
         device = self.ctx.device
         with isolated_evaluation_state(self.model, self.agent):
-            total = torch.zeros((), device=device)
-            count = 0
             with self.averaged():
-                for features, targets, tokens in DevicePrefetcher(self.val_loader, device):
-                    preds = self.model(features, targets, tokens)
-                    if tokens and all(token is None for token in tokens):
-                        continue
-                    total += self.agent.compute_loss(features, targets, preds).detach().float()
-                    count += 1
-            sums = self.ctx.all_reduce_sum(torch.stack([total, torch.tensor(float(count), device=device)]))
-            return (sums[0] / sums[1].clamp(min=1.0)).item()
+                with eval_inference_context(self.model):
+                    total = torch.zeros((), device=device)
+                    count = 0
+                    for features, targets, tokens in DevicePrefetcher(self.val_loader, device):
+                        preds = self.model(features, targets, tokens)
+                        if tokens and all(token is None for token in tokens):
+                            continue
+                        total += self.agent.compute_loss(features, targets, preds).detach().float()
+                        count += 1
+                    sums = self.ctx.all_reduce_sum(torch.stack([total, torch.tensor(float(count), device=device)]))
+                    return (sums[0] / sums[1].clamp(min=1.0)).item()
 
     def end_epoch(self, epoch: int, train_loss: float) -> None:
         val_loss = None

@@ -61,10 +61,10 @@ class ProfileRuntimeView:
     def pixel_patches(self, images_tensor):
         return self.core.pixel_patches(images_tensor, processor=self.processor)
 
-    def embed_image(self, image_paths, chunk_size=6):
+    def embed_image(self, image_paths, chunk_size=None):
         return self.core.embed_image(image_paths, chunk_size=chunk_size, processor=self.processor)
 
-    def embed_image_tensor(self, images_tensor, chunk_size=6):
+    def embed_image_tensor(self, images_tensor, chunk_size=None):
         return self.core.embed_image_tensor(images_tensor, chunk_size=chunk_size, processor=self.processor)
 
     def forward(self, *args, **kwargs):

@@ -46,11 +46,6 @@ class DeformableAggregationFunction(Function):
             sampling_location,
             weights,
         ) = ctx.saved_tensors
-        mc_ms_feat = mc_ms_feat.contiguous().float()
-        spatial_shape = spatial_shape.contiguous().int()
-        scale_start_index = scale_start_index.contiguous().int()
-        sampling_location = sampling_location.contiguous().float()
-        weights = weights.contiguous().float()
 
         grad_mc_ms_feat = torch.zeros_like(mc_ms_feat)
         grad_sampling_location = torch.zeros_like(sampling_location)

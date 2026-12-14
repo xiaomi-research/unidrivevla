@@ -56,6 +56,10 @@ class DevicePrefetcher:
     def __iter__(self):
         iterator = iter(self.loader)
         stream = torch.cuda.Stream(self.device) if self.device.type == "cuda" else None
+        # Only overlap next-batch fetch + H2D before yield when using worker processes:
+        # num_workers == 0 runs transforms in the main process, so advancing early could perturb
+        # main-process RNG ordering and exact-resume boundaries.
+        overlap = stream is not None and int(getattr(self.loader, "num_workers", 0) or 0) > 0
         pending = self.next_batch(iterator, stream)
         while pending is not None:
             if stream is not None:
@@ -63,5 +67,8 @@ class DevicePrefetcher:
                 current.wait_stream(stream)
                 record_stream(pending, current)
             batch, pending = pending, None
+            if overlap:
+                pending = self.next_batch(iterator, stream)
             yield batch
-            pending = self.next_batch(iterator, stream)
+            if not overlap:
+                pending = self.next_batch(iterator, stream)

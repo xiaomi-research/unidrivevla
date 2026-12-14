@@ -219,12 +219,197 @@ def check_camera_inputs_parity_and_delta_cache():
     assert torch.allclose(head.norm_delta(x), x / (torch.tensor([1.5, 0.5]) + 1e-6), atol=1e-6)
 
 
+def check_device_prefetcher_overlap_and_exact_safety():
+    from unittest.mock import patch
+    from drivevla.data.prefetch import DevicePrefetcher
+
+    class _RecordingLoader:
+        def __init__(self, items, num_workers):
+            self.items = list(items)
+            self.num_workers = num_workers
+            self.fetched = []
+
+        def __len__(self):
+            return len(self.items)
+
+        def __iter__(self):
+            for idx, item in enumerate(self.items):
+                self.fetched.append(idx)
+                yield item
+
+    class _FakeStream:
+        def __init__(self, _device=None):
+            pass
+
+        def wait_stream(self, _other):
+            pass
+
+    class _FakeStreamCtx:
+        def __init__(self, _stream):
+            pass
+
+        def __enter__(self):
+            return None
+
+        def __exit__(self, *_args):
+            return False
+
+    # num_workers == 0: must NOT advance iterator before caller finishes yielded batch.
+    loader_zero = _RecordingLoader([{"x": torch.tensor([i])} for i in range(4)], num_workers=0)
+    with patch("torch.cuda.Stream", _FakeStream), \
+         patch("torch.cuda.stream", _FakeStreamCtx), \
+         patch("torch.cuda.current_stream", lambda _dev: _FakeStream()), \
+         patch("drivevla.data.prefetch.to_device", side_effect=lambda obj, _dev: obj):
+        prefetcher = DevicePrefetcher(loader_zero, torch.device("cuda"))
+        seen_fetched_at_yield = []
+        for batch in prefetcher:
+            seen_fetched_at_yield.append((int(batch["x"].item()), list(loader_zero.fetched)))
+        assert seen_fetched_at_yield == [(0, [0]), (1, [0, 1]), (2, [0, 1, 2]), (3, [0, 1, 2, 3])], seen_fetched_at_yield
+
+    # num_workers > 0 on CUDA: MUST prefetch batch k+1 BEFORE yielding batch k for true H2D overlap.
+    loader_workers = _RecordingLoader([{"x": torch.tensor([i])} for i in range(4)], num_workers=2)
+    with patch("torch.cuda.Stream", _FakeStream), \
+         patch("torch.cuda.stream", _FakeStreamCtx), \
+         patch("torch.cuda.current_stream", lambda _dev: _FakeStream()), \
+         patch("drivevla.data.prefetch.to_device", side_effect=lambda obj, _dev: obj):
+        prefetcher = DevicePrefetcher(loader_workers, torch.device("cuda"))
+        seen_fetched_at_yield = []
+        for batch in prefetcher:
+            seen_fetched_at_yield.append((int(batch["x"].item()), list(loader_workers.fetched)))
+        assert seen_fetched_at_yield == [
+            (0, [0, 1]), (1, [0, 1, 2]), (2, [0, 1, 2, 3]), (3, [0, 1, 2, 3])
+        ], seen_fetched_at_yield
+
+
+def check_photometric_apply_bgr_and_turbojpeg_singleton():
+    from unittest.mock import patch
+    from PIL import Image
+    from drivevla.adapters.unidrivevla import _load_bgr_view
+    from drivevla.data import lmdb_store
+    from drivevla.data.augment import PhotoMetricDistortion
+
+    rng = np.random.default_rng(123)
+    aug = PhotoMetricDistortion()
+    for seed in range(25):
+        rgb = rng.integers(0, 256, (32, 48, 3), dtype=np.uint8)
+        np.random.seed(seed)
+        ref = np.asarray(aug(Image.fromarray(rgb)))[:, :, ::-1]
+        np.random.seed(seed)
+        fast = aug.apply_bgr(rgb[:, :, ::-1])
+        assert np.array_equal(fast, ref), f"seed {seed} mismatch between apply_bgr and __call__"
+        np.random.seed(seed)
+        via_view = _load_bgr_view(rgb, 32, 48, image_augment=SimpleNamespace(transforms=[aug]))
+        assert np.array_equal(via_view, ref), f"seed {seed} mismatch via _load_bgr_view fast path"
+
+    created = []
+
+    class _FakeTurbo:
+        def __init__(self):
+            created.append(os.getpid())
+
+        def decode(self, raw, pixel_format=None):
+            return np.zeros((4, 4, 3), dtype=np.uint8)
+
+    fake_mod = SimpleNamespace(TJPF_RGB=0, TurboJPEG=_FakeTurbo)
+    lmdb_store._TURBOJPEG_SINGLETON = None
+    lmdb_store._TURBOJPEG_PID = None
+    with patch.dict(sys.modules, {"turbojpeg": fake_mod}):
+        lmdb_store.decode_image_bytes(b"fake", decoder="turbojpeg", output="numpy")
+        lmdb_store.decode_image_bytes(b"fake", decoder="turbojpeg", output="numpy")
+        assert len(created) == 1, f"expected 1 TurboJPEG singleton per process, got {len(created)}"
+        lmdb_store._TURBOJPEG_PID = -1  # simulate fork PID change
+        lmdb_store.decode_image_bytes(b"fake", decoder="turbojpeg", output="numpy")
+        assert len(created) == 2, f"expected fresh TurboJPEG after PID change, got {len(created)}"
+    lmdb_store._TURBOJPEG_SINGLETON = None
+    lmdb_store._TURBOJPEG_PID = None
+
+
+def check_ema_chunked_update_parity():
+    from drivevla.train import ema as ema_mod
+
+    torch.manual_seed(11)
+    m_ref = nn.Sequential(nn.Linear(32, 32), nn.Linear(32, 16), nn.LayerNorm(16))
+    m_chk = nn.Sequential(nn.Linear(32, 32), nn.Linear(32, 16), nn.LayerNorm(16))
+    with torch.no_grad():
+        for p1, p2 in zip(m_ref.parameters(), m_chk.parameters()):
+            p2.copy_(p1)
+    m_ref[0].bfloat16()
+    m_chk[0].bfloat16()
+
+    old_chunk = ema_mod.EMA_CHUNK_NUMEL
+    try:
+        ema_mod.EMA_CHUNK_NUMEL = 1 << 24
+        ref = ema_mod.EMA(m_ref, decay=0.99)
+        ema_mod.EMA_CHUNK_NUMEL = 64  # force multi-chunk updates
+        chk = ema_mod.EMA(m_chk, decay=0.99)
+        assert len(chk._chunks) > 1
+        for _ in range(5):
+            with torch.no_grad():
+                for p1, p2 in zip(m_ref.parameters(), m_chk.parameters()):
+                    delta = torch.randn_like(p1) * 0.05
+                    p1.add_(delta)
+                    p2.add_(delta)
+            ref.update()
+            chk.update()
+        for s1, s2 in zip(ref.shadow, chk.shadow):
+            assert torch.equal(s1, s2), "chunked EMA update diverged from unchunked"
+    finally:
+        ema_mod.EMA_CHUNK_NUMEL = old_chunk
+
+
+def check_static_suffix_cache_and_eval_context():
+    from drivevla.adapters import eval_inference_context
+    from drivevla.models.unidrivevla.dense_heads.qwenvl3_vla_planning_head import (
+        QwenVL3APlanningHead,
+        _StaticSuffixCache,
+        _wrap_static_suffix_cache,
+    )
+
+    torch.manual_seed(5)
+    bsz, n_kv, prefix_len, head_dim = 2, 4, 12, 8
+    orig_ks = [torch.randn(bsz, n_kv, prefix_len, head_dim) for _ in range(3)]
+    orig_vs = [torch.randn(bsz, n_kv, prefix_len, head_dim) for _ in range(3)]
+    fake_dynamic = SimpleNamespace(
+        key_cache=[k.clone() for k in orig_ks],
+        value_cache=[v.clone() for v in orig_vs],
+        get_seq_length=lambda: prefix_len,
+    )
+    wrapped = _wrap_static_suffix_cache(fake_dynamic, prefix_len, max_suffix_len=6)
+    assert isinstance(wrapped, _StaticSuffixCache) and len(wrapped) == 3
+
+    for step in range(4):
+        QwenVL3APlanningHead._trim_kv_cache(wrapped, prefix_len)
+        assert wrapped.get_seq_length() == prefix_len
+        new_len = 5 if step < 3 else 9  # step 3 tests defensive buffer growth > max_suffix_len
+        for layer_idx in range(3):
+            nk = torch.randn(bsz, n_kv, new_len, head_dim)
+            nv = torch.randn(bsz, n_kv, new_len, head_dim)
+            out_k, out_v = wrapped.update(nk, nv, layer_idx)
+            ref_k = torch.cat([orig_ks[layer_idx], nk], dim=-2)
+            ref_v = torch.cat([orig_vs[layer_idx], nv], dim=-2)
+            assert torch.equal(out_k, ref_k) and torch.equal(out_v, ref_v)
+        assert wrapped.get_seq_length() == prefix_len + new_len
+
+    # Mock non-tensor cache must pass through untouched.
+    mock_cache = SimpleNamespace(seq_len=prefix_len)
+    assert _wrap_static_suffix_cache(mock_cache, prefix_len, 6) is mock_cache
+
+    # Standalone plain module enters inference_mode; DDP/FSDP would stay in no_grad.
+    plain = nn.Linear(4, 4)
+    with eval_inference_context(plain):
+        assert torch.is_inference_mode_enabled()
+
+
 def main():
     check_master_adamw_chunking()
     check_fast_export_and_hardlink_copy()
     check_dcp_multithreaded_roundtrip()
     check_no_duplicate_save_resume_on_max_steps()
     check_camera_inputs_parity_and_delta_cache()
+    check_device_prefetcher_overlap_and_exact_safety()
+    check_photometric_apply_bgr_and_turbojpeg_singleton()
+    check_ema_chunked_update_parity()
+    check_static_suffix_cache_and_eval_context()
     print("OK: all infra optimization checks passed")
 
 

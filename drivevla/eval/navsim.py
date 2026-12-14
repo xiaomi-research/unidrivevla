@@ -232,7 +232,14 @@ class NavsimEvaluator(SubprocessEvaluator):
                 from drivevla.eval.sharding import ShardedDataset
                 dataset = ShardedDataset(dataset, getattr(self, "shard_index", 0), self.num_shards)
             dataset = with_worker_transform(dataset, policy)
-            self.loader = make_loader(dataset, evaluation_params(trainer.cfg), False, trainer.ctx.rank,
+            params = evaluation_params(trainer.cfg)
+            eval_bs = _select(self.section, "batch_size")
+            if eval_bs is not None:
+                eval_bs = int(eval_bs)
+                if eval_bs < 1:
+                    raise ValueError("evaluator.batch_size must be positive")
+                params["batch_size"] = eval_bs
+            self.loader = make_loader(dataset, params, False, trainer.ctx.rank,
                                       trainer.ctx.world_size, pad_eval=trainer.args.strategy == "fsdp")
         return self.loader
 

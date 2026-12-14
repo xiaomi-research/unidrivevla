@@ -226,6 +226,8 @@ def main(argv=None):
                         help="use the stage-2 architecture")
     parser.add_argument("--flow-noise-temperature", type=float, default=None,
                         help="override inference flow noise scale (0.0 for deterministic zero-init denoising)")
+    parser.add_argument("--warmup", action="store_true", default=False,
+                        help="run one dummy inference pass before serving to avoid cold-start first-request latency")
     parser.add_argument("--host")
     parser.add_argument("--port", type=int)
     args = parser.parse_args(argv)
@@ -242,6 +244,9 @@ def main(argv=None):
         flow_temp = OmegaConf.select(cfg, "flow_noise_temperature")
     runtime = load_runtime(profile, checkpoint, device, with_motion, args.vlm_path, checkpoint_frame,
                            flow_noise_temperature=flow_temp)
+    if args.warmup or bool(OmegaConf.select(cfg, "warmup", default=False)):
+        LOG.info("Running closed-loop runtime warmup pass...")
+        runtime.warmup()
     serve(runtime, args.host or cfg.host, args.port or cfg.port)
 
 

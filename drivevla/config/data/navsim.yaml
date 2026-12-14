@@ -22,6 +22,8 @@ train:                   # no official NAVSIM recipe: the stage-1 one of the age
   max_epochs: 10         # stage2_max_epochs set)
   ema_decay: 0.0
 augment: null            # no official recipe to take augmentation from; frames are independent (no world poses)
+dataloader:
+  eval_batch_size: 4     # NAVSIM is single-frame stateless; batching speeds up eval without affecting temporal tasks
 
 evaluator:
   name: navsim

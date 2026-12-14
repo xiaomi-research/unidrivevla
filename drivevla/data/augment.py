@@ -95,12 +95,12 @@ class PhotoMetricDistortion:
     def __init__(self, brightness_delta=32.0, contrast=(0.5, 1.5), saturation=(0.5, 1.5), hue_delta=18.0):
         self.brightness_delta, self.contrast, self.saturation, self.hue_delta = brightness_delta, contrast, saturation, hue_delta
 
-    def __call__(self, image):
+    def apply_bgr(self, img_bgr: np.ndarray) -> np.ndarray:
+        """Apply photometric distortion directly on an HWC BGR array, returning uint8 HWC BGR."""
         import cv2
         from numpy import random
-        from PIL import Image
 
-        img = np.asarray(image, dtype=np.float32)[:, :, ::-1].copy()
+        img = np.asarray(img_bgr, dtype=np.float32).copy()
         if random.randint(2):
             img += random.uniform(-self.brightness_delta, self.brightness_delta)
         mode = random.randint(2)
@@ -118,7 +118,13 @@ class PhotoMetricDistortion:
             img *= random.uniform(*self.contrast)
         if random.randint(2):
             img = img[..., random.permutation(3)]
-        return Image.fromarray(np.ascontiguousarray(np.clip(img, 0, 255).astype(np.uint8)[:, :, ::-1]))
+        return np.clip(img, 0, 255).astype(np.uint8)
+
+    def __call__(self, image):
+        from PIL import Image
+
+        bgr = self.apply_bgr(np.asarray(image)[:, :, ::-1])
+        return Image.fromarray(np.ascontiguousarray(bgr[:, :, ::-1]))
 
 
 def image_augment(section):

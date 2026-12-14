@@ -14,6 +14,7 @@
 from __future__ import annotations
 
 import copy
+import inspect
 import math
 from typing import Literal, Optional, Dict, Any, List
 import glob
@@ -84,6 +85,68 @@ def cache_kv(cache):
     return list(cache)
 
 
+_SDPA_GQA_SUPPORTED: Dict[tuple, bool] = {}
+_SDPA_HAS_ENABLE_GQA: Optional[bool] = None
+
+
+def _sdpa_supports_native_gqa(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    attn_mask: Optional[torch.Tensor],
+) -> bool:
+    """Probe once per (device, dtype, head_dim, mask, grad) whether fused SDPA supports native enable_gqa
+    without falling back to O(L^2) math attention."""
+    global _SDPA_HAS_ENABLE_GQA
+    if _SDPA_HAS_ENABLE_GQA is None:
+        try:
+            _SDPA_HAS_ENABLE_GQA = "enable_gqa" in inspect.signature(F.scaled_dot_product_attention).parameters
+        except (TypeError, ValueError):
+            _SDPA_HAS_ENABLE_GQA = False
+    if not _SDPA_HAS_ENABLE_GQA:
+        return False
+    if not q.is_cuda:
+        return True
+    need_grad = bool(torch.is_grad_enabled() and (q.requires_grad or k.requires_grad or v.requires_grad))
+    key = (
+        q.device.index,
+        q.dtype,
+        q.shape[-1],
+        attn_mask is not None,
+        attn_mask.dtype if attn_mask is not None else None,
+        need_grad,
+    )
+    cached = _SDPA_GQA_SUPPORTED.get(key)
+    if cached is not None:
+        return cached
+    supported = False
+    try:
+        from torch.nn.attention import SDPBackend, sdpa_kernel
+
+        backends = [SDPBackend.EFFICIENT_ATTENTION, SDPBackend.CUDNN_ATTENTION, SDPBackend.FLASH_ATTENTION]
+        with torch.inference_mode(False):
+            with torch.enable_grad() if need_grad else torch.no_grad():
+                q_p = torch.empty((1, 4, 8, q.shape[-1]), device=q.device, dtype=q.dtype, requires_grad=need_grad)
+                k_p = torch.empty((1, 2, 8, q.shape[-1]), device=q.device, dtype=q.dtype, requires_grad=need_grad)
+                v_p = torch.empty((1, 2, 8, q.shape[-1]), device=q.device, dtype=q.dtype, requires_grad=need_grad)
+                m_p = (
+                    torch.zeros((1, 1, 8, 8), device=q.device, dtype=attn_mask.dtype)
+                    if attn_mask is not None
+                    else None
+                )
+                with sdpa_kernel(backends):
+                    out = F.scaled_dot_product_attention(
+                        q_p, k_p, v_p, attn_mask=m_p, dropout_p=0.0, is_causal=False, enable_gqa=True
+                    )
+                    if need_grad:
+                        out.sum().backward()
+        supported = True
+    except Exception:
+        supported = False
+    _SDPA_GQA_SUPPORTED[key] = supported
+    return supported
+
+
 def compute_layer_complete(
     layer_idx,
     inputs_embeds,
@@ -97,6 +160,8 @@ def compute_layer_complete(
     deepstack_visual_embeds=None,
     visual_pos_masks=None,
     prefix_kv=None,
+    rope_cos=None,
+    rope_sin=None,
 ):
     """One layer of the streams in inputs_embeds (None: absent). prefix_kv, the prefix's cached (key, value) of this
     layer (rotary applied), goes in front of the keys when the prefix stream itself is absent."""
@@ -128,15 +193,20 @@ def compute_layer_complete(
     key_states = torch.cat(key_states, dim=2)
     value_states = torch.cat(value_states, dim=2)
 
-    dummy_tensor = torch.zeros(
-        query_states.shape[0],
-        query_states.shape[2],
-        query_states.shape[-1],
-        device=query_states.device,
-        dtype=query_states.dtype,
-    )
-
-    cos, sin = base_lm.rotary_emb(dummy_tensor, position_ids)
+    if (
+        rope_cos is not None
+        and rope_sin is not None
+        and rope_cos.dtype == query_states.dtype
+        and rope_cos.device == query_states.device
+    ):
+        cos, sin = rope_cos, rope_sin
+    else:
+        dummy_tensor = torch.empty(
+            (query_states.shape[0], 1, query_states.shape[-1]),
+            device=query_states.device,
+            dtype=query_states.dtype,
+        )
+        cos, sin = base_lm.rotary_emb(dummy_tensor, position_ids)
 
     query_states, key_states = modeling_qwen3_vl.apply_rotary_pos_emb(
         query_states, key_states, cos, sin, unsqueeze_dim=1
@@ -177,7 +247,8 @@ def compute_layer_complete(
                     f"mask(Q,K)=({attention_mask.shape[-2]},{attention_mask.shape[-1]}) "
                     f"but Q,K=({query_states.shape[2]},{key_states.shape[2]})."
                 )
-            attention_mask = attention_mask.to(query_states.dtype)  # SDPA wants the bias in the query dtype
+            if attention_mask.dtype != query_states.dtype:
+                attention_mask = attention_mask.to(query_states.dtype)  # SDPA wants the bias in the query dtype
 
         num_kv_heads = base_lm.layers[layer_idx].self_attn.config.num_key_value_heads
         n_rep = num_heads // num_kv_heads
@@ -185,7 +256,8 @@ def compute_layer_complete(
         if n_rep * num_kv_heads != num_heads:
             raise ValueError(f"Invalid GQA config: num_heads={num_heads} not divisible by num_kv_heads={num_kv_heads}")
 
-        if n_rep > 1:
+        use_native_gqa = n_rep > 1 and _sdpa_supports_native_gqa(query_states, key_states, value_states, attention_mask)
+        if n_rep > 1 and not use_native_gqa:
             key_states = repeat_kv(key_states, n_rep)
             value_states = repeat_kv(value_states, n_rep)
 
@@ -193,6 +265,8 @@ def compute_layer_complete(
             "dropout_p": 0.0,
             "is_causal": False,
         }
+        if use_native_gqa:
+            sdpa_kwargs["enable_gqa"] = True
         try:
             att_output = F.scaled_dot_product_attention(
                 query_states,
@@ -245,7 +319,8 @@ def compute_layer_complete(
         out_emb = layer.self_attn.o_proj(curr_att_out)
 
         out_emb = out_emb + hidden_states
-        after_first_residual = out_emb.clone()
+        # post_attention_layernorm and mlp are strictly out-of-place, so no .clone() copy is needed.
+        after_first_residual = out_emb
 
         out_emb = layer.post_attention_layernorm(out_emb)
 
@@ -614,7 +689,16 @@ class Qwen3VLWithExpertModel(nn.Module):
         else:
             raise ValueError(f"Invalid precision: {precision}")
 
-    def embed_image(self, image_paths: list[list[str]], chunk_size: int = 6, processor=None):
+    def _resolve_vision_chunk_size(self, chunk_size: Optional[int]) -> int:
+        if chunk_size is not None:
+            return max(1, int(chunk_size))
+        env_chunk = os.environ.get("DRIVEVLA_VISION_CHUNK_SIZE", "").strip()
+        if env_chunk:
+            return max(1, int(env_chunk))
+        return max(1, int(getattr(self, "vision_chunk_size", 6) or 6))
+
+    def embed_image(self, image_paths: list[list[str]], chunk_size: Optional[int] = None, processor=None):
+        chunk_size = self._resolve_vision_chunk_size(chunk_size)
         processor = processor or self.processor
         flat_image_paths = [path for sample in image_paths for path in sample]
 
@@ -662,8 +746,21 @@ class Qwen3VLWithExpertModel(nn.Module):
         p, t, m = proc.patch_size, proc.temporal_patch_size, proc.merge_size
         x = images_tensor.flatten(0, 1)[:, [2, 1, 0]].clamp(0, 255).to(torch.uint8).float()
         # rescale folded into mean / std, in the fast processor's order: bit-identical pixel values
-        mean = (torch.tensor(proc.image_mean) * (1.0 / proc.rescale_factor)).to(x.device).view(1, -1, 1, 1)
-        std = (torch.tensor(proc.image_std) * (1.0 / proc.rescale_factor)).to(x.device).view(1, -1, 1, 1)
+        norm_cache = getattr(self, "_pixel_norm_cache", None)
+        if norm_cache is None:
+            norm_cache = {}
+            self._pixel_norm_cache = norm_cache
+        norm_key = (id(proc), x.device, tuple(proc.image_mean), tuple(proc.image_std), float(proc.rescale_factor))
+        cached_norm = norm_cache.get(norm_key)
+        if cached_norm is None:
+            inv_scale = 1.0 / proc.rescale_factor
+            mean = (torch.tensor(proc.image_mean, dtype=torch.float32) * inv_scale).to(x.device).view(1, -1, 1, 1)
+            std = (torch.tensor(proc.image_std, dtype=torch.float32) * inv_scale).to(x.device).view(1, -1, 1, 1)
+            if len(norm_cache) >= 8:
+                norm_cache.clear()
+            norm_cache[norm_key] = (mean, std)
+        else:
+            mean, std = cached_norm
         x = (x - mean) / std
         n, c, h, w = x.shape
         if h % (p * m) or w % (p * m):
@@ -672,11 +769,21 @@ class Qwen3VLWithExpertModel(nn.Module):
         x = x.unsqueeze(1).expand(n, t, c, h, w).reshape(n, t, c, gh // m, m, p, gw // m, m, p)
         pixel_values = x.permute(0, 3, 6, 4, 7, 2, 1, 5, 8).reshape(n * gh * gw, c * t * p * p)
         grid = torch.tensor([[1, gh, gw]], device=x.device, dtype=torch.long).repeat(n, 1)
+        self._last_patch_grid_hw = (id(grid), gh, gw, n)
         return pixel_values, grid
 
-    def embed_image_tensor(self, images_tensor: torch.Tensor, chunk_size: int = 6, processor=None):
+    def embed_image_tensor(self, images_tensor: torch.Tensor, chunk_size: Optional[int] = None, processor=None):
+        chunk_size = self._resolve_vision_chunk_size(chunk_size)
         pixel_values, grids = self.pixel_patches(images_tensor, processor=processor)
-        rows = int(grids[0, 1] * grids[0, 2])
+        cached_hw = getattr(self, "_last_patch_grid_hw", None)
+        if cached_hw is not None and cached_hw[0] == id(grids):
+            _, gh, gw, num_images = cached_hw
+            rows = gh * gw
+        else:
+            grid0 = grids[0].tolist()
+            gh, gw = int(grid0[1]), int(grid0[2])
+            num_images = int(grids.shape[0])
+            rows = gh * gw
 
         visual = self.qwen3_vl.visual
         # The official patched Qwen3-VL (qwenvl3/transformers_replace) returns the pre-merger hidden states after
@@ -685,35 +792,42 @@ class Qwen3VLWithExpertModel(nn.Module):
         taps = list(visual.deepstack_visual_indexes) + [len(visual.blocks) - 1]
         all_embs, all_grids, all_deepstack, all_raw = [], [], [], []
 
-        for i in range(0, grids.shape[0], chunk_size):
-            pix = pixel_values[i * rows:(i + chunk_size) * rows].to(self.qwen3_vl.dtype)
-            grid = grids[i:i + chunk_size]
-
-            raw = []
-            hooks = [visual.blocks[k].register_forward_hook(lambda _module, _args, out: raw.append(out)) for k in taps]
-            try:
+        raw: List[torch.Tensor] = []
+        hooks = [visual.blocks[k].register_forward_hook(lambda _module, _args, out: raw.append(out)) for k in taps]
+        try:
+            for i in range(0, num_images, chunk_size):
+                raw = []
+                pix = pixel_values[i * rows:(i + chunk_size) * rows].to(self.qwen3_vl.dtype)
+                grid = grids[i:i + chunk_size]
                 visual_out = visual(hidden_states=pix, grid_thw=grid)
-            finally:
-                for hook in hooks:
-                    hook.remove()
-            if len(visual_out) > 2:
-                raw = list(visual_out[2])
+                if len(visual_out) > 2:
+                    raw = list(visual_out[2])
 
-            all_embs.append(visual_out[0])
-            all_grids.append(grid)
-            all_deepstack.append(visual_out[1] or [])
-            all_raw.append(raw)
+                all_embs.append(visual_out[0])
+                all_grids.append(grid)
+                all_deepstack.append(visual_out[1] or [])
+                all_raw.append(raw)
+        finally:
+            for hook in hooks:
+                hook.remove()
 
-        image_features = torch.cat(all_embs, dim=0)
-        all_grids = torch.cat(all_grids, dim=0)
+        if len(all_embs) == 1:
+            image_features = all_embs[0]
+            all_grids_cat = all_grids[0]
+            deepstack_features = list(all_deepstack[0])
+            raw_features = list(all_raw[0])
+        else:
+            image_features = torch.cat(all_embs, dim=0)
+            all_grids_cat = torch.cat(all_grids, dim=0)
+            deepstack_features = [torch.cat(level, dim=0) for level in zip(*all_deepstack)]
+            raw_features = [torch.cat(level, dim=0) for level in zip(*all_raw)]
 
         merge_size = self.qwen3_vl.visual.spatial_merge_size
-        feature_lens = (all_grids[:, 1] * all_grids[:, 2]) // (merge_size * merge_size)
+        per_view_len = (gh * gw) // (merge_size * merge_size)
+        feature_lens_list = [per_view_len] * num_images
+        self._last_image_grid_hw = (id(all_grids_cat), gh, gw)
 
-        deepstack_features = [torch.cat(level, dim=0) for level in zip(*all_deepstack)]
-        raw_features = [torch.cat(level, dim=0) for level in zip(*all_raw)]
-
-        return image_features, feature_lens.tolist(), all_grids, deepstack_features, raw_features
+        return image_features, feature_lens_list, all_grids_cat, deepstack_features, raw_features
 
     def forward(
         self,
@@ -786,6 +900,7 @@ class Qwen3VLWithExpertModel(nn.Module):
 
         else:
             models = [_unwrap_lm(self.qwen3_vl.language_model), self.qwen3_perception_expert, self.qwen3_action_expert]
+            base_lm = models[0]
             num_layers = self.qwen3_vl.config.text_config.num_hidden_layers
 
             use_gradient_checkpointing = (
@@ -797,6 +912,25 @@ class Qwen3VLWithExpertModel(nn.Module):
             attn_implementation = attn_implementation or getattr(
                 self, "_vla_attn_impl", getattr(self.qwen3_vl.config, "_attn_implementation", "eager"))
             layer_kv = cache_kv(past_key_values) if past_key_values is not None else None
+
+            # Hoist RoPE (cos, sin) and SDPA additive mask dtype cast once outside the layer loop.
+            rope_cos = rope_sin = None
+            first_stream = next((h for h in inputs_embeds if h is not None), None)
+            if first_stream is not None and num_layers > 0:
+                ref_dtype = first_stream.dtype
+                rope_ref = torch.empty(
+                    (first_stream.shape[0], 1, base_lm.layers[0].self_attn.head_dim),
+                    device=first_stream.device,
+                    dtype=ref_dtype,
+                )
+                rope_cos, rope_sin = base_lm.rotary_emb(rope_ref, position_ids)
+                if (
+                    attn_implementation == "sdpa"
+                    and attention_mask is not None
+                    and attention_mask.is_floating_point()
+                    and attention_mask.dtype != ref_dtype
+                ):
+                    attention_mask = attention_mask.to(ref_dtype)
 
             for layer_idx in range(num_layers):
                 prefix_kv = layer_kv[layer_idx] if layer_kv is not None else None
@@ -815,6 +949,8 @@ class Qwen3VLWithExpertModel(nn.Module):
                         deepstack_visual_embeds,
                         visual_pos_masks,
                         prefix_kv,
+                        rope_cos,
+                        rope_sin,
                         use_reentrant=False,
                     )
                 else:
@@ -831,6 +967,8 @@ class Qwen3VLWithExpertModel(nn.Module):
                         deepstack_visual_embeds=deepstack_visual_embeds,
                         visual_pos_masks=visual_pos_masks,
                         prefix_kv=prefix_kv,
+                        rope_cos=rope_cos,
+                        rope_sin=rope_sin,
                     )
 
                 if return_middle_layers is not None and layer_idx in return_middle_layers:

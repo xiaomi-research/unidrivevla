@@ -165,6 +165,22 @@ def _write_index_parquet(path: Path, records: Sequence[Mapping[str, Any]]) -> Op
     return path
 
 
+_TURBOJPEG_SINGLETON = None
+_TURBOJPEG_PID: Optional[int] = None
+
+
+def _get_turbojpeg():
+    """Return a fork-safe process-local TurboJPEG decoder instance."""
+    global _TURBOJPEG_SINGLETON, _TURBOJPEG_PID
+    pid = os.getpid()
+    if _TURBOJPEG_SINGLETON is None or _TURBOJPEG_PID != pid:
+        from turbojpeg import TurboJPEG
+
+        _TURBOJPEG_SINGLETON = TurboJPEG()
+        _TURBOJPEG_PID = pid
+    return _TURBOJPEG_SINGLETON
+
+
 def decode_image_bytes(raw: bytes, *, decoder: str = "pil", output: str = "pil") -> Any:
     """Decode raw JPEG/PNG bytes with explicit backend and guaranteed output type.
 
@@ -204,9 +220,9 @@ def decode_image_bytes(raw: bytes, *, decoder: str = "pil", output: str = "pil")
 
     if mode == "turbojpeg":
         try:
-            from turbojpeg import TJPF_RGB, TurboJPEG
+            from turbojpeg import TJPF_RGB
 
-            rgb = np.ascontiguousarray(TurboJPEG().decode(raw, pixel_format=TJPF_RGB))
+            rgb = np.ascontiguousarray(_get_turbojpeg().decode(raw, pixel_format=TJPF_RGB))
             if out_mode == "numpy":
                 return rgb
             from PIL import Image

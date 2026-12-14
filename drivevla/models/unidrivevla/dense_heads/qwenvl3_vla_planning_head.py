@@ -57,6 +57,147 @@ from drivevla.models.core.box3d import *
 
 from .unified_perception_decoder import UnifiedPerceptionDecoder
 
+try:
+    from transformers.cache_utils import Cache as _HFCacheBase
+except ImportError:
+    _HFCacheBase = object
+
+
+class _StaticSuffixLayer:
+    """Per-layer fixed-prefix + in-place suffix KV buffer (zero full-prefix cat across ODE steps)."""
+
+    is_sliding = False
+
+    def __init__(self, key_prefix: torch.Tensor, value_prefix: torch.Tensor, max_suffix_len: int):
+        self.prefix_len = int(key_prefix.shape[-2])
+        total_len = self.prefix_len + max(1, int(max_suffix_len))
+        self._k_buf = torch.empty(
+            (*key_prefix.shape[:-2], total_len, key_prefix.shape[-1]),
+            dtype=key_prefix.dtype,
+            device=key_prefix.device,
+        )
+        self._v_buf = torch.empty(
+            (*value_prefix.shape[:-2], total_len, value_prefix.shape[-1]),
+            dtype=value_prefix.dtype,
+            device=value_prefix.device,
+        )
+        self._k_buf[:, :, :self.prefix_len].copy_(key_prefix)
+        self._v_buf[:, :, :self.prefix_len].copy_(value_prefix)
+        self.keys = self._k_buf[:, :, :self.prefix_len]
+        self.values = self._v_buf[:, :, :self.prefix_len]
+        self.is_initialized = True
+        self.dtype = key_prefix.dtype
+        self.device = key_prefix.device
+
+    def reset_suffix(self, prefix_len: Optional[int] = None) -> None:
+        if prefix_len is not None:
+            self.prefix_len = int(prefix_len)
+        self.keys = self._k_buf[:, :, :self.prefix_len]
+        self.values = self._v_buf[:, :, :self.prefix_len]
+
+    def get_seq_length(self) -> int:
+        return int(self.keys.shape[-2])
+
+    def get_max_cache_shape(self) -> int:
+        return int(self._k_buf.shape[-2])
+
+    def get_mask_sizes(self, cache_position: torch.Tensor) -> Tuple[int, int]:
+        return self.get_seq_length() + int(cache_position.shape[0]), 0
+
+    def update(self, key_states: torch.Tensor, value_states: torch.Tensor, cache_kwargs=None):
+        new_len = int(key_states.shape[-2])
+        end = self.prefix_len + new_len
+        if end > self._k_buf.shape[-2]:
+            k_new = torch.empty(
+                (*self._k_buf.shape[:-2], end, self._k_buf.shape[-1]),
+                dtype=self._k_buf.dtype,
+                device=self._k_buf.device,
+            )
+            v_new = torch.empty(
+                (*self._v_buf.shape[:-2], end, self._v_buf.shape[-1]),
+                dtype=self._v_buf.dtype,
+                device=self._v_buf.device,
+            )
+            k_new[:, :, :self.prefix_len].copy_(self._k_buf[:, :, :self.prefix_len])
+            v_new[:, :, :self.prefix_len].copy_(self._v_buf[:, :, :self.prefix_len])
+            self._k_buf, self._v_buf = k_new, v_new
+        self._k_buf[:, :, self.prefix_len:end].copy_(key_states)
+        self._v_buf[:, :, self.prefix_len:end].copy_(value_states)
+        self.keys = self._k_buf[:, :, :end]
+        self.values = self._v_buf[:, :, :end]
+        return self.keys, self.values
+
+
+class _StaticSuffixCache(_HFCacheBase):
+    """Fixed-prefix KV cache compatible with transformers Cache APIs for zero-cat ODE denoising."""
+
+    def __init__(self, key_prefix_list: List[torch.Tensor], value_prefix_list: List[torch.Tensor], max_suffix_len: int):
+        self.layers = [
+            _StaticSuffixLayer(k, v, max_suffix_len) for k, v in zip(key_prefix_list, value_prefix_list)
+        ]
+
+    @property
+    def key_cache(self) -> List[torch.Tensor]:
+        return [layer.keys for layer in self.layers]
+
+    @property
+    def value_cache(self) -> List[torch.Tensor]:
+        return [layer.values for layer in self.layers]
+
+    def reset_suffix(self, prefix_len: Optional[int] = None) -> None:
+        for layer in self.layers:
+            layer.reset_suffix(prefix_len)
+
+    def update(self, key_states: torch.Tensor, value_states: torch.Tensor, layer_idx: int, cache_kwargs=None):
+        return self.layers[layer_idx].update(key_states, value_states, cache_kwargs)
+
+    def get_seq_length(self, layer_idx: int = 0) -> int:
+        if layer_idx >= len(self.layers):
+            return 0
+        return self.layers[layer_idx].get_seq_length()
+
+    def get_max_cache_shape(self, layer_idx: int = 0) -> Optional[int]:
+        if layer_idx >= len(self.layers):
+            return None
+        return self.layers[layer_idx].get_max_cache_shape()
+
+    def get_max_length(self) -> Optional[int]:
+        return self.get_max_cache_shape(0)
+
+    def get_mask_sizes(self, cache_position: torch.Tensor, layer_idx: int) -> Tuple[int, int]:
+        return self.layers[layer_idx].get_mask_sizes(cache_position)
+
+    def __len__(self) -> int:
+        return len(self.layers)
+
+
+def _wrap_static_suffix_cache(past_key_values, cached_len: int, max_suffix_len: int):
+    """Wrap a real tensor-backed HF KV cache into _StaticSuffixCache; pass mocks through unchanged."""
+    if past_key_values is None or isinstance(past_key_values, _StaticSuffixCache):
+        return past_key_values
+    keys: List[torch.Tensor] = []
+    values: List[torch.Tensor] = []
+    if hasattr(past_key_values, "layers"):
+        for layer in past_key_values.layers:
+            k = getattr(layer, "keys", None)
+            v = getattr(layer, "values", None)
+            if not (torch.is_tensor(k) and torch.is_tensor(v) and k.ndim == 4 and v.ndim == 4 and k.shape[-2] >= cached_len):
+                return past_key_values
+            keys.append(k[:, :, :cached_len])
+            values.append(v[:, :, :cached_len])
+    elif hasattr(past_key_values, "key_cache") and hasattr(past_key_values, "value_cache"):
+        for k, v in zip(past_key_values.key_cache, past_key_values.value_cache):
+            if not (torch.is_tensor(k) and torch.is_tensor(v) and k.ndim == 4 and v.ndim == 4 and k.shape[-2] >= cached_len):
+                return past_key_values
+            keys.append(k[:, :, :cached_len])
+            values.append(v[:, :, :cached_len])
+    else:
+        return past_key_values
+    if not keys:
+        return past_key_values
+    return _StaticSuffixCache(keys, values, max_suffix_len=max_suffix_len)
+
+
 @dataclass
 class DrivingBatch:
     images: torch.Tensor
@@ -69,6 +210,7 @@ class DrivingBatch:
     traj_answer_ids: Optional[torch.Tensor] = None
     traj_answer_mask: Optional[torch.Tensor] = None
     traj_labels: Optional[torch.Tensor] = None
+    traj_answer_lens: Optional[List[int]] = None
     prompt_lens: Optional[List[int]] = None
     coc_answer_ids: Optional[torch.Tensor] = None
     coc_answer_mask: Optional[torch.Tensor] = None
@@ -242,6 +384,7 @@ class QwenVL3APlanningHead(LeadPlanningMixin, nn.Module):
         lead_tp_empty_prob: float = 0.0,
         lead_flow_decoupled_mask: bool = False,
         lead_fp32_speed_proj: bool = False,
+        vision_chunk_size: int = 6,
         **kwargs,
     ):
         """view_tokens name the cameras in the order `img` stacks them; command_prompts are the prompt texts of the
@@ -426,6 +569,7 @@ class QwenVL3APlanningHead(LeadPlanningMixin, nn.Module):
                 processor_use_fast=processor_use_fast,
             )
             self.qwen3_vl_with_expert.cast_stream_dtype = cast_stream_dtype
+            self.qwen3_vl_with_expert.vision_chunk_size = max(1, int(vision_chunk_size))
         else:
             # The multi-profile policy owns this shared model once; register only the private heads here.
             object.__setattr__(self, "qwen3_vl_with_expert", shared_runtime)
@@ -1013,8 +1157,12 @@ class QwenVL3APlanningHead(LeadPlanningMixin, nn.Module):
                 projected_features.append(feat)
 
         if all_image_grids is not None and len(all_image_grids) > 0:
-            grid0 = all_image_grids[0].tolist()
-            h_grid, w_grid = int(grid0[1]), int(grid0[2])
+            cached_grid_hw = getattr(getattr(self, "qwen3_vl_with_expert", None), "_last_image_grid_hw", None)
+            if cached_grid_hw is not None and cached_grid_hw[0] == id(all_image_grids):
+                h_grid, w_grid = int(cached_grid_hw[1]), int(cached_grid_hw[2])
+            else:
+                grid0 = all_image_grids[0].tolist()
+                h_grid, w_grid = int(grid0[1]), int(grid0[2])
             num_views = getattr(self, "_num_views", 6)
 
             for ds_feat in projected_features:
@@ -1242,20 +1390,31 @@ class QwenVL3APlanningHead(LeadPlanningMixin, nn.Module):
 
         tokenizer = self.qwen3_vl_with_expert.processor.tokenizer
 
-        im_start_id = tokenizer.encode("<|im_start|>", add_special_tokens=False)[0]
-        im_end_id = tokenizer.encode("<|im_end|>", add_special_tokens=False)[0]
-        nl_id = tokenizer.encode("\n", add_special_tokens=False)[0]
+        tmpl_cache = getattr(self, "_chat_template_cache", None)
+        tmpl_key = (id(tokenizer), self.system_prompt)
+        if tmpl_cache is None or tmpl_cache[0] != tmpl_key:
+            im_start_id = tokenizer.encode("<|im_start|>", add_special_tokens=False)[0]
+            im_end_id = tokenizer.encode("<|im_end|>", add_special_tokens=False)[0]
+            nl_id = tokenizer.encode("\n", add_special_tokens=False)[0]
 
-        system_ids = tokenizer.encode("system", add_special_tokens=False)
-        user_ids = tokenizer.encode("user", add_special_tokens=False)
-        assistant_ids = tokenizer.encode("assistant", add_special_tokens=False)
+            system_ids = tokenizer.encode("system", add_special_tokens=False)
+            user_ids = tokenizer.encode("user", add_special_tokens=False)
+            assistant_ids = tokenizer.encode("assistant", add_special_tokens=False)
 
-        sys_content_ids = tokenizer.encode(self.system_prompt, add_special_tokens=False)
-        sys_part = [im_start_id] + system_ids + [nl_id] + sys_content_ids + [im_end_id, nl_id]
-
-        user_start_part = [im_start_id] + user_ids + [nl_id]
-
-        user_end_assistant_start_part = [im_end_id, nl_id, im_start_id] + assistant_ids + [nl_id]
+            sys_content_ids = tokenizer.encode(self.system_prompt, add_special_tokens=False)
+            sys_part = [im_start_id] + system_ids + [nl_id] + sys_content_ids + [im_end_id, nl_id]
+            user_start_part = [im_start_id] + user_ids + [nl_id]
+            user_end_assistant_start_part = [im_end_id, nl_id, im_start_id] + assistant_ids + [nl_id]
+            self._chat_template_cache = (
+                tmpl_key,
+                im_end_id,
+                nl_id,
+                sys_part,
+                user_start_part,
+                user_end_assistant_start_part,
+            )
+        else:
+            _, im_end_id, nl_id, sys_part, user_start_part, user_end_assistant_start_part = tmpl_cache
 
         input_ids_list = []
         attention_mask_list = []
@@ -1307,12 +1466,17 @@ class QwenVL3APlanningHead(LeadPlanningMixin, nn.Module):
             input_ids_list.append(torch.tensor(full_ids, dtype=torch.long))
             attention_mask_list.append(torch.ones(len(full_ids), dtype=torch.long))
 
-        tokenized_prompt = pad_sequence(input_ids_list, batch_first=True, padding_value=tokenizer.pad_token_id).to(device)
-        tokenized_prompt_mask = pad_sequence(attention_mask_list, batch_first=True, padding_value=0).to(device)
+        tokenized_prompt = pad_sequence(input_ids_list, batch_first=True, padding_value=tokenizer.pad_token_id).to(
+            device, non_blocking=True
+        )
+        tokenized_prompt_mask = pad_sequence(attention_mask_list, batch_first=True, padding_value=0).to(
+            device, non_blocking=True
+        )
 
         traj_answer_ids = None
         traj_answer_mask = None
         traj_labels = None
+        traj_answer_lens = None
         if gt_trajs is not None:
             if self.traj_ar_target == "waypoint":
                 gt_trajs_target = torch.cumsum(gt_trajs, dim=1)
@@ -1333,11 +1497,12 @@ class QwenVL3APlanningHead(LeadPlanningMixin, nn.Module):
                 answer_token_ids = answer_token_ids + [im_end_id, nl_id]
                 answer_ids_list.append(torch.tensor(answer_token_ids, dtype=torch.long))
 
+            FIXED_ANSWER_MAX_LEN = 128
+            traj_answer_lens = [min(int(row.numel()), FIXED_ANSWER_MAX_LEN) for row in answer_ids_list]
             traj_answer_ids = pad_sequence(
                 answer_ids_list, batch_first=True, padding_value=tokenizer.pad_token_id
-            ).to(device)
+            ).to(device, non_blocking=True)
 
-            FIXED_ANSWER_MAX_LEN = 128
             curr_ans_len = traj_answer_ids.shape[1]
             if curr_ans_len < FIXED_ANSWER_MAX_LEN:
                 traj_answer_ids = F.pad(
@@ -1365,8 +1530,12 @@ class QwenVL3APlanningHead(LeadPlanningMixin, nn.Module):
                 rows.append(torch.tensor(ids, dtype=torch.long))
                 masks.append(torch.ones(len(ids), dtype=torch.long))
             coc_answer_lens = [min(row.numel(), COC_MAX_NEW_TOKENS) for row in rows]
-            coc_answer_ids = pad_sequence(rows, batch_first=True, padding_value=tokenizer.pad_token_id).to(device)
-            coc_answer_mask = pad_sequence(masks, batch_first=True, padding_value=0).to(device)
+            coc_answer_ids = pad_sequence(rows, batch_first=True, padding_value=tokenizer.pad_token_id).to(
+                device, non_blocking=True
+            )
+            coc_answer_mask = pad_sequence(masks, batch_first=True, padding_value=0).to(
+                device, non_blocking=True
+            )
             width = COC_MAX_NEW_TOKENS
             if coc_answer_ids.shape[1] < width:
                 pad = width - coc_answer_ids.shape[1]
@@ -1396,6 +1565,7 @@ class QwenVL3APlanningHead(LeadPlanningMixin, nn.Module):
             traj_answer_ids=traj_answer_ids,
             traj_answer_mask=traj_answer_mask,
             traj_labels=traj_labels,
+            traj_answer_lens=traj_answer_lens,
             coc_answer_ids=coc_answer_ids,
             coc_answer_mask=coc_answer_mask,
             coc_labels=coc_labels,
@@ -1407,7 +1577,27 @@ class QwenVL3APlanningHead(LeadPlanningMixin, nn.Module):
         images_tensor = batch.images
         device = self.action_in_proj.weight.device
 
-        image_features, feature_lens, all_image_grids, deepstack_features, raw_features = self.qwen3_vl_with_expert.embed_image_tensor(images_tensor)
+        vision_reuse = getattr(self, "_reuse_vision_cache", None)
+        vision_key = (
+            (id(images_tensor), images_tensor.data_ptr(), tuple(images_tensor.shape), images_tensor._version)
+            if vision_reuse is not None and torch.is_tensor(images_tensor)
+            else None
+        )
+        cached_vision = vision_reuse.get(vision_key) if vision_key is not None else None
+        if cached_vision is not None:
+            image_features, feature_lens, all_image_grids, deepstack_features, raw_features = cached_vision
+        else:
+            image_features, feature_lens, all_image_grids, deepstack_features, raw_features = (
+                self.qwen3_vl_with_expert.embed_image_tensor(images_tensor)
+            )
+            if vision_key is not None:
+                vision_reuse[vision_key] = (
+                    image_features,
+                    feature_lens,
+                    all_image_grids,
+                    deepstack_features,
+                    raw_features,
+                )
 
         tokenizer = self.qwen3_vl_with_expert.processor.tokenizer
         vision_start_id = self.qwen3_vl_with_expert.qwen3_vl.config.vision_start_token_id
@@ -1437,11 +1627,13 @@ class QwenVL3APlanningHead(LeadPlanningMixin, nn.Module):
             vision_cache = {}
             self._vision_prefix_cache = vision_cache
 
+        expected_image_tokens = 0
         for b_idx in range(bs):
             sample_lens = tuple(
                 int(feature_lens[b_idx * num_views_per_sample + v_idx])
                 for v_idx in range(num_views_per_sample)
             )
+            expected_image_tokens += sum(sample_lens)
             vkey = (
                 tuple(view_ids_py[:num_views_per_sample]),
                 sample_lens,
@@ -1474,7 +1666,9 @@ class QwenVL3APlanningHead(LeadPlanningMixin, nn.Module):
 
         answer_ids = batch.traj_answer_ids if batch.traj_answer_ids is not None else batch.coc_answer_ids
         answer_mask = batch.traj_answer_mask if batch.traj_answer_ids is not None else batch.coc_answer_mask
+        answer_lens_cpu = batch.traj_answer_lens if batch.traj_answer_ids is not None else batch.coc_answer_lens
         FIXED_TOTAL_LEN = FIXED_PREFIX_MAX_LEN + (answer_ids.shape[1] if answer_ids is not None else 0)
+        did_truncate = False
 
         if answer_ids is not None:
             full_ids_list = []
@@ -1485,6 +1679,7 @@ class QwenVL3APlanningHead(LeadPlanningMixin, nn.Module):
                     p_ids = self._trim_prefix_ids_keep_prompt_tail(
                         p_ids, FIXED_PREFIX_MAX_LEN, vision_prefix_lens[b_idx])
                     prompt_lens_list[b_idx] = int(p_ids.shape[0])
+                    did_truncate = True
                 full_ids_list.append(torch.cat([p_ids, a_ids], dim=0))
 
             prefix_input_ids = pad_sequence(
@@ -1495,12 +1690,14 @@ class QwenVL3APlanningHead(LeadPlanningMixin, nn.Module):
                 prefix_input_ids = F.pad(prefix_input_ids, (0, FIXED_TOTAL_LEN - curr_len), value=tokenizer.pad_token_id)
             elif curr_len > FIXED_TOTAL_LEN:
                 prefix_input_ids = prefix_input_ids[:, :FIXED_TOTAL_LEN]
+                did_truncate = True
         else:
             prefix_input_ids = pad_sequence(prefix_input_ids_list, batch_first=True, padding_value=tokenizer.pad_token_id)
             curr_len = prefix_input_ids.shape[1]
             if curr_len < FIXED_PREFIX_MAX_LEN:
                 prefix_input_ids = F.pad(prefix_input_ids, (0, FIXED_PREFIX_MAX_LEN - curr_len), value=tokenizer.pad_token_id)
             elif curr_len > FIXED_PREFIX_MAX_LEN:
+                did_truncate = True
                 trimmed_ids_list = []
                 for b_idx, p_ids in enumerate(prefix_input_ids_list):
                     p_ids = self._trim_prefix_ids_keep_prompt_tail(
@@ -1527,7 +1724,8 @@ class QwenVL3APlanningHead(LeadPlanningMixin, nn.Module):
 
         image_mask = (prefix_input_ids == image_token_id)
 
-        target_count = int(image_mask.sum().item())
+        # Avoid a GPU-CPU sync on the common non-truncated path where exact image token count is known on CPU.
+        target_count = int(image_mask.sum().item()) if did_truncate else expected_image_tokens
         current_count = image_features.shape[0]
         if target_count != current_count:
             if current_count > target_count:
@@ -1544,7 +1742,11 @@ class QwenVL3APlanningHead(LeadPlanningMixin, nn.Module):
         if answer_mask is not None:
             for b_idx in range(bs):
                 p_len = prompt_lens_list[b_idx]
-                real_ans_len = int(answer_mask[b_idx].sum().item())
+                real_ans_len = (
+                    int(answer_lens_cpu[b_idx])
+                    if answer_lens_cpu is not None and b_idx < len(answer_lens_cpu)
+                    else int(answer_mask[b_idx].sum().item())
+                )
                 prefix_att_marks[b_idx, p_len:p_len + real_ans_len] = 1
 
         batch.prompt_lens = prompt_lens_list
@@ -2133,7 +2335,11 @@ class QwenVL3APlanningHead(LeadPlanningMixin, nn.Module):
             if batch.traj_answer_ids is not None:
                 for b_idx in range(bsz):
                     p_len = batch.prompt_lens[b_idx]
-                    real_ans_len = int(batch.traj_answer_mask[b_idx].sum().item())
+                    real_ans_len = (
+                        int(batch.traj_answer_lens[b_idx])
+                        if batch.traj_answer_lens is not None and b_idx < len(batch.traj_answer_lens)
+                        else int(batch.traj_answer_mask[b_idx].sum().item())
+                    )
                     att_2d_masks[b_idx, prefix_len:, p_len:p_len + real_ans_len] = False
             att_mask_input = self._prepare_attention_masks_4d(att_2d_masks)
 
@@ -2543,7 +2749,7 @@ class QwenVL3APlanningHead(LeadPlanningMixin, nn.Module):
                 ar_outputs = self.forward_ar_batch(ar_batch)
                 ar_loss_total = ar_outputs['loss_ar']
                 stats['loss_vlm_raw'] = ar_outputs['loss_vlm_raw']
-                stats['ar_planning_ratio'] = (ar_outputs['loss_vlm_raw'] / (planning_loss.detach() + 1e-6)).item()
+                stats['ar_planning_ratio'] = (ar_outputs['loss_vlm_raw'] / (planning_loss.detach() + 1e-6)).detach()
             else:
                 stats['loss_vlm_raw'] = torch.tensor(0.0, device=planning_loss.device)
                 stats['ar_planning_ratio'] = 0.0
@@ -2640,62 +2846,29 @@ class QwenVL3APlanningHead(LeadPlanningMixin, nn.Module):
 
         self.qwen3_vl_with_expert.qwen3_vl.visual.config._attn_implementation = self.hf_attn_impl
 
-        prefix_embs, prefix_pad_masks, prefix_att_masks, all_image_grids, prefix_input_ids, deepstack_features, raw_features, prompt_only_len = self.embed_prefix(batch)
+        # When CoC is active, embed_prefix runs twice on the exact same batch.images tensor.
+        # Reuse the first ViT pass across the second embed_prefix call, then release immediately.
+        self._reuse_vision_cache = {} if self.coc_language_prompt else None
+        try:
+            prefix_embs, prefix_pad_masks, prefix_att_masks, all_image_grids, prefix_input_ids, deepstack_features, raw_features, prompt_only_len = self.embed_prefix(batch)
 
-        if prefix_embs.dtype != dtype:
-            prefix_embs = prefix_embs.to(dtype)
-
-        prefix_att_2d = make_att_2d_masks(prefix_pad_masks, prefix_att_masks)
-        prefix_att_2d_4d = self._inference_mask(prefix_att_2d, dtype)
-
-        prefix_pos_ids, _ = self.get_position_ids(prefix_input_ids, all_image_grids, prefix_pad_masks)
-        max_prefix_pos = prefix_pos_ids.max(dim=0).values.max(dim=-1, keepdim=True).values
-
-        _ds_embeds = deepstack_features if self.driving_deepstack and deepstack_features is not None else None
-        _vis_masks = (
-            (prefix_input_ids == self.qwen3_vl_with_expert.qwen3_vl.config.image_token_id)
-            if _ds_embeds is not None else None
-        )
-
-        self.qwen3_vl_with_expert.qwen3_vl.language_model.config._attn_implementation = self._inference_attn_impl
-
-        (prefix_out, _, _), past_key_values, _ = self.qwen3_vl_with_expert.forward(
-            attention_mask=prefix_att_2d_4d,
-            position_ids=prefix_pos_ids,
-            past_key_values=None,
-            inputs_embeds=[prefix_embs, None, None],
-            use_cache=True,
-            deepstack_visual_embeds=_ds_embeds,
-            visual_pos_masks=_vis_masks,
-        )
-
-        if self.coc_language_prompt:
-            coc_texts = self._generate_coc_tokens(
-                batch, prefix_out, past_key_values, prefix_pad_masks, prefix_pos_ids,
-            )
-            batch = self._rebuild_planning_batch_with_coc(
-                batch,
-                coc_texts,
-                hist_traj=hist_traj,
-                **{key: kwargs[key] for key in ("target_point_previous", "target_point", "target_point_next")
-                   if key in kwargs},
-            )
-
-            # decodes text, re-tokenizes it, and prefills a fresh planning prefix.
-            # The CoC generation cache ends before the planner's rebuilt assistant answer.
-            (prefix_embs, prefix_pad_masks, prefix_att_masks, all_image_grids, prefix_input_ids,
-             deepstack_features, raw_features, prompt_only_len) = self.embed_prefix(batch)
             if prefix_embs.dtype != dtype:
                 prefix_embs = prefix_embs.to(dtype)
+
             prefix_att_2d = make_att_2d_masks(prefix_pad_masks, prefix_att_masks)
             prefix_att_2d_4d = self._inference_mask(prefix_att_2d, dtype)
+
             prefix_pos_ids, _ = self.get_position_ids(prefix_input_ids, all_image_grids, prefix_pad_masks)
             max_prefix_pos = prefix_pos_ids.max(dim=0).values.max(dim=-1, keepdim=True).values
+
             _ds_embeds = deepstack_features if self.driving_deepstack and deepstack_features is not None else None
             _vis_masks = (
-                prefix_input_ids == self.qwen3_vl_with_expert.qwen3_vl.config.image_token_id
+                (prefix_input_ids == self.qwen3_vl_with_expert.qwen3_vl.config.image_token_id)
                 if _ds_embeds is not None else None
             )
+
+            self.qwen3_vl_with_expert.qwen3_vl.language_model.config._attn_implementation = self._inference_attn_impl
+
             (prefix_out, _, _), past_key_values, _ = self.qwen3_vl_with_expert.forward(
                 attention_mask=prefix_att_2d_4d,
                 position_ids=prefix_pos_ids,
@@ -2705,6 +2878,45 @@ class QwenVL3APlanningHead(LeadPlanningMixin, nn.Module):
                 deepstack_visual_embeds=_ds_embeds,
                 visual_pos_masks=_vis_masks,
             )
+
+            if self.coc_language_prompt:
+                coc_texts = self._generate_coc_tokens(
+                    batch, prefix_out, past_key_values, prefix_pad_masks, prefix_pos_ids,
+                )
+                batch = self._rebuild_planning_batch_with_coc(
+                    batch,
+                    coc_texts,
+                    hist_traj=hist_traj,
+                    **{key: kwargs[key] for key in ("target_point_previous", "target_point", "target_point_next")
+                       if key in kwargs},
+                )
+
+                # decodes text, re-tokenizes it, and prefills a fresh planning prefix (reusing first-pass ViT output).
+                # The CoC generation cache ends before the planner's rebuilt assistant answer.
+                (prefix_embs, prefix_pad_masks, prefix_att_masks, all_image_grids, prefix_input_ids,
+                 deepstack_features, raw_features, prompt_only_len) = self.embed_prefix(batch)
+                if prefix_embs.dtype != dtype:
+                    prefix_embs = prefix_embs.to(dtype)
+                prefix_att_2d = make_att_2d_masks(prefix_pad_masks, prefix_att_masks)
+                prefix_att_2d_4d = self._inference_mask(prefix_att_2d, dtype)
+                prefix_pos_ids, _ = self.get_position_ids(prefix_input_ids, all_image_grids, prefix_pad_masks)
+                max_prefix_pos = prefix_pos_ids.max(dim=0).values.max(dim=-1, keepdim=True).values
+                _ds_embeds = deepstack_features if self.driving_deepstack and deepstack_features is not None else None
+                _vis_masks = (
+                    prefix_input_ids == self.qwen3_vl_with_expert.qwen3_vl.config.image_token_id
+                    if _ds_embeds is not None else None
+                )
+                (prefix_out, _, _), past_key_values, _ = self.qwen3_vl_with_expert.forward(
+                    attention_mask=prefix_att_2d_4d,
+                    position_ids=prefix_pos_ids,
+                    past_key_values=None,
+                    inputs_embeds=[prefix_embs, None, None],
+                    use_cache=True,
+                    deepstack_visual_embeds=_ds_embeds,
+                    visual_pos_masks=_vis_masks,
+                )
+        finally:
+            self._reuse_vision_cache = None
 
         source_features = raw_features if self.feature_source == "raw" else deepstack_features
         feature_maps = self.project_and_reshape_features(
@@ -2856,6 +3068,10 @@ class QwenVL3APlanningHead(LeadPlanningMixin, nn.Module):
             if route_noise is None:
                 route_noise = self._lead_flow_sample_noise((bsz, N_ROUTE, 1), device, seed_offset=0)
             r_t = route_noise.to(device=device, dtype=torch.float32)
+            if int(num_steps) > 1:
+                past_key_values = _wrap_static_suffix_cache(
+                    past_key_values, cached_pad_masks.shape[1], max_suffix_len=N_ROUTE + self.action_horizon
+                )
             for _ in range(int(num_steps)):
                 expanded_time = time_tensor.expand(bsz)
                 v_r, v_t = self._denoise_lead_joint_step(
@@ -2879,6 +3095,11 @@ class QwenVL3APlanningHead(LeadPlanningMixin, nn.Module):
             max_perception_pos = max_perception_pos + N_STABLE
 
         if not getattr(self, "lead_route_flow", False):
+            if int(num_steps) > 1:
+                max_suffix = self.action_horizon + (0 if getattr(self, "is_lead", False) else 3)
+                past_key_values = _wrap_static_suffix_cache(
+                    past_key_values, cached_pad_masks.shape[1], max_suffix_len=max_suffix
+                )
             for _ in range(int(num_steps)):
                 expanded_time = time_tensor.expand(bsz)
                 v_t = self._denoise_step(
@@ -2925,7 +3146,12 @@ class QwenVL3APlanningHead(LeadPlanningMixin, nn.Module):
 
     @staticmethod
     def _trim_kv_cache(past_key_values, cached_len):
-        if past_key_values is None or past_key_values.get_seq_length() <= cached_len:
+        if past_key_values is None:
+            return
+        if isinstance(past_key_values, _StaticSuffixCache):
+            past_key_values.reset_suffix(cached_len)
+            return
+        if past_key_values.get_seq_length() <= cached_len:
             return
         if hasattr(past_key_values, "layers"):
             for layer in past_key_values.layers:

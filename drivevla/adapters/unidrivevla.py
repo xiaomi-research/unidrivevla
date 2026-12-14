@@ -111,6 +111,7 @@ class Profile:
     lead_tp_empty_prob: float = 0.0              # LEAD-only: prob all 3 TPs are dropped to learnable tp_null_token
     lead_flow_decoupled_mask: bool = False       # LEAD flow-only: RouteFlow reads TP (not Traj), Traj reads Route (not TP)
     lead_fp32_speed_proj: bool = False           # LEAD-only: keep scalar ego speed norm + linear in fp32 (default False = bf16)
+    vision_chunk_size: int = 6                   # ViT image chunk size (default 6 preserves VRAM; raise on 80GB GPUs)
 
     @classmethod
     def from_config(cls, cfg) -> "Profile":
@@ -184,6 +185,10 @@ class Profile:
             raise ValueError("profile.lead_fp32_speed_proj must be a boolean")
         if profile.lead_fp32_speed_proj and profile.prompt_style != "lead":
             raise ValueError("profile.lead_fp32_speed_proj is supported only for prompt_style='lead'")
+        if (isinstance(profile.vision_chunk_size, bool)
+                or not isinstance(profile.vision_chunk_size, int)
+                or profile.vision_chunk_size < 1):
+            raise ValueError("profile.vision_chunk_size must be an integer >= 1")
         return profile
 
     def command_id(self, name: str) -> int:
@@ -246,6 +251,12 @@ def _load_bgr_view(path, height: int, width: int, image_augment=None, geometry=N
             image = image.transpose(Image.FLIP_LEFT_RIGHT)
         image = image.rotate(geometry["rotate"])
     if image_augment is not None:
+        apply_bgr = getattr(image_augment, "apply_bgr", None)
+        if callable(apply_bgr):
+            return apply_bgr(np.asarray(image)[:, :, ::-1])
+        transforms = getattr(image_augment, "transforms", None)
+        if transforms and len(transforms) == 1 and callable(getattr(transforms[0], "apply_bgr", None)):
+            return transforms[0].apply_bgr(np.asarray(image)[:, :, ::-1])
         image = image_augment(image)
     return np.asarray(image)[:, :, ::-1]
 
@@ -730,6 +741,7 @@ def head_kwargs(profile: Profile, vlm_path: str, vae_path: Optional[str], train_
         lead_tp_empty_prob=profile.lead_tp_empty_prob,
         lead_flow_decoupled_mask=profile.lead_flow_decoupled_mask,
         lead_fp32_speed_proj=profile.lead_fp32_speed_proj,
+        vision_chunk_size=profile.vision_chunk_size,
     )
 
 

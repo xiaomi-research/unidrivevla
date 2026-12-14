@@ -416,7 +416,21 @@ def checked_trajectories(output, count, steps=None):
     return values
 
 
-@torch.no_grad()
+def eval_inference_context(model):
+    """Use torch.inference_mode() for standalone inference; keep torch.no_grad() on DDP/FSDP2 training wrappers."""
+    from torch.nn.parallel import DistributedDataParallel as DDP
+
+    if isinstance(model, DDP):
+        return torch.no_grad()
+    try:
+        from torch.distributed.fsdp import FSDPModule
+    except ImportError:
+        return torch.inference_mode()
+    if any(isinstance(module, FSDPModule) for module in model.modules()):
+        return torch.no_grad()
+    return torch.inference_mode()
+
+
 def predict(model, loader, ctx, *, steps=None, extra_keys=(), eval_seed=None) -> Optional[Dict[str, object]]:
     """`pred_traj` (and optional `extra_keys`) of every sample of `loader`, gathered on rank 0; None on other ranks."""
     from drivevla.data import DevicePrefetcher
@@ -427,34 +441,35 @@ def predict(model, loader, ctx, *, steps=None, extra_keys=(), eval_seed=None) ->
     mine: Dict[str, object] = {}
     error = None
     with isolated_evaluation_state(model, eval_seed=eval_seed):
-        for features, _, tokens in DevicePrefetcher(loader, ctx.device):
-            result = model(features)
-            if error is None:  # all ranks must finish their scheduled forwards before exchanging failures
-                try:
-                    predictions = checked_trajectories(result, len(tokens), steps)
-                    extras = {}
-                    for key in extra_keys:
-                        value = result.get(key)
-                        if value is None:
-                            continue
-                        array = value.detach().float().cpu().numpy() if torch.is_tensor(value) else np.asarray(value, dtype=np.float32)
-                        if len(array) != len(tokens) or not np.isfinite(array).all():
-                            raise ValueError(f"invalid or non-finite {key!r} prediction")
-                        extras[key] = array
-                    for index, (token, pose) in enumerate(zip(tokens, predictions)):
-                        if token is None:
-                            continue
-                        if not isinstance(token, str) or not token or token in mine:
-                            raise ValueError(f"empty or repeated evaluation token {token!r}")
-                        if extra_keys:
-                            item = {"pred_traj": pose}
-                            for key, array in extras.items():
-                                item[key] = array[index]
-                            mine[token] = item
-                        else:
-                            mine[token] = pose
-                except (ValueError, KeyError, TypeError) as exc:
-                    error = str(exc)
+        with eval_inference_context(model):
+            for features, _, tokens in DevicePrefetcher(loader, ctx.device):
+                result = model(features)
+                if error is None:  # all ranks must finish their scheduled forwards before exchanging failures
+                    try:
+                        predictions = checked_trajectories(result, len(tokens), steps)
+                        extras = {}
+                        for key in extra_keys:
+                            value = result.get(key)
+                            if value is None:
+                                continue
+                            array = value.detach().float().cpu().numpy() if torch.is_tensor(value) else np.asarray(value, dtype=np.float32)
+                            if len(array) != len(tokens) or not np.isfinite(array).all():
+                                raise ValueError(f"invalid or non-finite {key!r} prediction")
+                            extras[key] = array
+                        for index, (token, pose) in enumerate(zip(tokens, predictions)):
+                            if token is None:
+                                continue
+                            if not isinstance(token, str) or not token or token in mine:
+                                raise ValueError(f"empty or repeated evaluation token {token!r}")
+                            if extra_keys:
+                                item = {"pred_traj": pose}
+                                for key, array in extras.items():
+                                    item[key] = array[index]
+                                mine[token] = item
+                            else:
+                                mine[token] = pose
+                    except (ValueError, KeyError, TypeError) as exc:
+                        error = str(exc)
     gathered = [(mine, error)]
     if ctx.world_size > 1:
         gathered = [None] * ctx.world_size if ctx.is_main else None

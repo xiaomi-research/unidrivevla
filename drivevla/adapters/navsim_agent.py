@@ -64,9 +64,10 @@ class UniDriveVLANavsimAgent(AbstractAgent):
     def get_target_builders(self):
         return [SampleTargetBuilder()]
 
-    @torch.no_grad()
+    @torch.inference_mode()
     def compute_trajectory(self, agent_input: AgentInput) -> Trajectory:
         features, _ = self._transform(self._features.compute_features(agent_input), {})
-        batch = {k: v.unsqueeze(0).to(self._device) if torch.is_tensor(v) else [v] for k, v in features.items()}
+        batch = {k: v.unsqueeze(0).to(self._device, non_blocking=True) if torch.is_tensor(v) else [v]
+                 for k, v in features.items()}
         poses = checked_trajectories(self.policy(batch), 1, self._sampling.num_poses)[0]
         return Trajectory(poses, self._sampling)
