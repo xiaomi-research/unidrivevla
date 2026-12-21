@@ -46,3 +46,4 @@ ego_keypoints:
   fix_scale: [[0.45, 0, 0]]
 decoder_norm: false
 hf_attn_impl: flash_attention_2
+vision_chunk_size: 24  # 24 x 384x384 patches (~13.8k) matches nuScenes 6 x 960x540 ViT activation VRAM

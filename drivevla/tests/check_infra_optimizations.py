@@ -400,6 +400,73 @@ def check_static_suffix_cache_and_eval_context():
         assert torch.is_inference_mode_enabled()
 
 
+def check_lead_and_b2d_fast_paths():
+    from drivevla.adapters.unidrivevla import _load_bgr_view
+    from drivevla.data.bench2drive import connect_lanes, near_town_lanes, nearby_trigger_indices, to_lidar
+    from drivevla.data.lead_infos import _map_lines
+    from drivevla.models.unidrivevla.dense_heads.lead_planning import LeadPlanningMixin
+
+    # 1. _load_bgr_view identity fast path (LEAD 384x384 & closed-loop) matches PIL round-trip bit-identically.
+    rng = np.random.default_rng(99)
+    strip_bgr = rng.integers(0, 256, (384, 1152, 3), dtype=np.uint8)
+    rgb_view = strip_bgr[:, 384:768, ::-1]  # non-contiguous RGB slice (zero-copy from LEAD strip)
+    fast_bgr = _load_bgr_view(rgb_view, 384, 384, geometry={"flip": False, "rotate": 0.0})
+    assert np.array_equal(fast_bgr, strip_bgr[:, 384:768])
+
+    # 2. Spatial town-map index + connect_lanes matches brute-force scan bit-identically.
+    n_lanes = 200
+    lane_pts, lane_sample_pts, lane_types, lane_ids, lane_topos = [], [], [], [], []
+    kinds = ("Broken", "Solid", "SolidSolid", "Center")
+    for i in range(n_lanes):
+        base_x = float((i % 20 - 10) * 20.0)
+        base_y = float((i // 20 - 5) * 20.0)
+        pts = np.stack([
+            np.linspace(base_x, base_x + 10.0, 5),
+            np.linspace(base_y, base_y + 5.0, 5),
+            np.zeros(5),
+        ], axis=-1)
+        lane_pts.append(pts)
+        lane_sample_pts.append(pts[::2])
+        lane_types.append(kinds[i % len(kinds)])
+        lane_ids.append([i, 0])
+        lane_topos.append([[i + 1, 0]] if i + 1 < n_lanes and i % 4 != 3 else [])
+    trig_pts = [
+        np.array([[1.0, 2.0, 0.0], [3.0, 4.0, 0.0], [5.0, 2.0, 0.0]]),
+        np.array([[150.0, 150.0, 0.0], [155.0, 155.0, 0.0]]),
+    ]
+    town = {
+        "lane_points": lane_pts,
+        "lane_sample_points": lane_sample_pts,
+        "lane_types": lane_types,
+        "lane_ids": lane_ids,
+        "lane_topos": lane_topos,
+        "trigger_volumes_points": trig_pts,
+        "trigger_volumes_types": ["Solid", "Broken"],
+    }
+    w2l = np.eye(4, dtype=np.float64)
+    w2l[:2, 3] = [-5.0, -3.0]
+    origin = np.linalg.inv(w2l)[:2, 3]
+    ref_near = [i for i, pts in enumerate(town["lane_sample_points"])
+                if np.min(np.linalg.norm(np.asarray(pts)[:, :2] - origin, axis=-1)) < 50.0]
+    assert near_town_lanes(town, origin, 50.0) == ref_near
+    assert list(nearby_trigger_indices(town, origin, w2l)) == [0]
+    lines = _map_lines(town, w2l)
+    assert len(lines) > 0 and all(len(xy) > 1 for _, xy in lines)
+
+    # 3. Branchless NaN-safe _lead_route_traj_consistency_loss: exact zero loss & zero finite grad when no overlap.
+    mixin = LeadPlanningMixin()
+    pred_traj = torch.randn(2, 8, 2, requires_grad=True)
+    pred_route = torch.randn(2, 10, 2, requires_grad=True)
+    gt_route = torch.stack([torch.arange(1.0, 11.0), torch.zeros(10)], dim=-1).unsqueeze(0).expand(2, -1, -1).clone()
+    gt_traj = torch.full((2, 8, 2), float("nan"))
+    gt_mask = torch.zeros(2, 8)
+    loss = mixin._lead_route_traj_consistency_loss(pred_traj, pred_route, gt_traj, gt_mask, gt_route, torch.tensor([0.2, 0.5]))
+    assert loss.item() == 0.0 and torch.isfinite(loss)
+    g_t, g_r = torch.autograd.grad(loss, (pred_traj, pred_route))
+    assert torch.isfinite(g_t).all() and g_t.eq(0).all()
+    assert torch.isfinite(g_r).all() and g_r.eq(0).all()
+
+
 def main():
     check_master_adamw_chunking()
     check_fast_export_and_hardlink_copy()
@@ -410,6 +477,7 @@ def main():
     check_photometric_apply_bgr_and_turbojpeg_singleton()
     check_ema_chunked_update_parity()
     check_static_suffix_cache_and_eval_context()
+    check_lead_and_b2d_fast_paths()
     print("OK: all infra optimization checks passed")
 
 

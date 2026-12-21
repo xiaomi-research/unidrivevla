@@ -235,21 +235,37 @@ def resize_crop(size, final_hw, train_resize: Optional[float], train: bool):
 
 def _load_bgr_view(path, height: int, width: int, image_augment=None, geometry=None, crop=None) -> np.ndarray:
     """Decode, resize/crop, augment, and return an HWC BGR uint8 view without an extra contiguous copy."""
+    no_geom = geometry is None or (not geometry["flip"] and float(geometry["rotate"]) == 0.0)
     if isinstance(path, np.ndarray):
         if path.dtype != np.uint8 or path.ndim != 3 or path.shape[2] != 3:
             raise ValueError("in-memory camera images must be RGB uint8 HxWx3 arrays")
-        source = Image.fromarray(path)
+        if crop is None and no_geom and path.shape[0] == height and path.shape[1] == width:
+            # Identity fast path (e.g. LEAD 384x384 strips & closed-loop frames): skip PIL round-trip completely.
+            bgr_view = path[:, :, ::-1]
+            if image_augment is None:
+                return bgr_view
+            apply_bgr = getattr(image_augment, "apply_bgr", None)
+            if callable(apply_bgr):
+                return apply_bgr(bgr_view)
+            transforms = getattr(image_augment, "transforms", None)
+            if transforms and len(transforms) == 1 and callable(getattr(transforms[0], "apply_bgr", None)):
+                return transforms[0].apply_bgr(bgr_view)
+        source = Image.fromarray(np.ascontiguousarray(path))
     else:
         source = Image.open(path)
     with source as image:
+        if image.mode != "RGB":
+            image = image.convert("RGB")
         if crop is None:
-            image = image.convert("RGB").resize((width, height), Image.BILINEAR)
+            if image.size != (width, height):
+                image = image.resize((width, height), Image.BILINEAR)
         else:  # bicubic: Pillow's default, which the official resize leaves
-            image = image.convert("RGB").resize(crop[1], Image.BICUBIC).crop(crop[2])
+            image = image.resize(crop[1], Image.BICUBIC).crop(crop[2])
     if geometry is not None:
         if geometry["flip"]:
             image = image.transpose(Image.FLIP_LEFT_RIGHT)
-        image = image.rotate(geometry["rotate"])
+        if float(geometry["rotate"]) != 0.0:
+            image = image.rotate(geometry["rotate"])
     if image_augment is not None:
         apply_bgr = getattr(image_augment, "apply_bgr", None)
         if callable(apply_bgr):

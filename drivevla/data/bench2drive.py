@@ -111,9 +111,9 @@ def connect_lanes(all_line_list, all_line_id_list, all_target_id):
                 break
             index = 0
             stop_loop = True
-        line_list = copy.deepcopy(all_line_list[index])
-        line_id_list = copy.deepcopy(all_line_id_list[index])
-        target_id = copy.deepcopy(all_target_id[index])
+        line_list = list(all_line_list[index])
+        line_id_list = list(all_line_id_list[index])
+        target_id = all_target_id[index]
         has_merged = False
         for target_index, target_line_id_list in enumerate(all_line_id_list):
             if target_index == index:
@@ -133,8 +133,8 @@ def connect_lanes(all_line_list, all_line_id_list, all_target_id):
                 target_line_list = all_line_list[target_index]
                 target_target_id = all_target_id[target_index]
                 if np.linalg.norm(target_line_list[sub_target_index][0] - line_list[-1][-1]) < 0.1:
-                    line_list.extend(copy.deepcopy(target_line_list[sub_target_index:]))
-                    line_id_list.extend(copy.deepcopy(target_line_id_list[sub_target_index:]))
+                    line_list.extend(target_line_list[sub_target_index:])
+                    line_id_list.extend(target_line_id_list[sub_target_index:])
                     if line_id_list != target_line_id_list:
                         all_line_list.append(line_list)
                         all_line_id_list.append(line_id_list)
@@ -213,6 +213,108 @@ def in_range(points: np.ndarray) -> np.ndarray:
 def to_lidar(points: np.ndarray, world2lidar: np.ndarray) -> np.ndarray:
     points = np.asarray(points, dtype=np.float64)
     return (np.concatenate([points[:, :3], np.ones((len(points), 1))], axis=1) @ world2lidar.T)[:, :2]
+
+
+_TOWN_MAP_INDEX_CACHE: Dict[int, tuple] = {}
+
+
+def get_town_map_index(town: dict) -> dict:
+    """Precompute vectorized AABBs and numpy arrays once per CARLA town map (100% bit-identical to linear scan)."""
+    sample_pts = town["lane_sample_points"]
+    trig_pts = town["trigger_volumes_points"]
+    key = id(town)
+    sig = (len(sample_pts), len(trig_pts))
+    cached = _TOWN_MAP_INDEX_CACHE.get(key)
+    if cached is not None and cached[0] is town and cached[1] == sig:
+        return cached[2]
+
+    n_lanes = len(sample_pts)
+    lane_sample_xy = []
+    min_x = np.empty(n_lanes, dtype=np.float64)
+    max_x = np.empty(n_lanes, dtype=np.float64)
+    min_y = np.empty(n_lanes, dtype=np.float64)
+    max_y = np.empty(n_lanes, dtype=np.float64)
+    for i, pts in enumerate(sample_pts):
+        arr = np.asarray(pts, dtype=np.float64)[:, :2]
+        lane_sample_xy.append(arr)
+        if len(arr):
+            min_x[i] = arr[:, 0].min()
+            max_x[i] = arr[:, 0].max()
+            min_y[i] = arr[:, 1].min()
+            max_y[i] = arr[:, 1].max()
+        else:
+            min_x[i] = max_x[i] = min_y[i] = max_y[i] = np.nan
+
+    lane_points_arr = [np.asarray(pts) for pts in town["lane_points"]]
+
+    n_trig = len(trig_pts)
+    trig_arrs = []
+    t_min_x = np.empty(n_trig, dtype=np.float64)
+    t_max_x = np.empty(n_trig, dtype=np.float64)
+    t_min_y = np.empty(n_trig, dtype=np.float64)
+    t_max_y = np.empty(n_trig, dtype=np.float64)
+    for i, pts in enumerate(trig_pts):
+        arr = np.asarray(pts, dtype=np.float64)
+        trig_arrs.append(arr)
+        if arr.ndim == 2 and len(arr):
+            t_min_x[i] = arr[:, 0].min()
+            t_max_x[i] = arr[:, 0].max()
+            t_min_y[i] = arr[:, 1].min()
+            t_max_y[i] = arr[:, 1].max()
+        else:
+            t_min_x[i] = t_max_x[i] = t_min_y[i] = t_max_y[i] = np.nan
+
+    index = {
+        "lane_sample_xy": lane_sample_xy,
+        "min_x": min_x,
+        "max_x": max_x,
+        "min_y": min_y,
+        "max_y": max_y,
+        "lane_points": lane_points_arr,
+        "trig_arrs": trig_arrs,
+        "t_min_x": t_min_x,
+        "t_max_x": t_max_x,
+        "t_min_y": t_min_y,
+        "t_max_y": t_max_y,
+    }
+    if len(_TOWN_MAP_INDEX_CACHE) >= 32:
+        _TOWN_MAP_INDEX_CACHE.clear()
+    _TOWN_MAP_INDEX_CACHE[key] = (town, sig, index)
+    return index
+
+
+def near_town_lanes(town: dict, origin_xy: np.ndarray, radius: float) -> List[int]:
+    """Return exact lane indices whose min Euclidean distance to origin_xy < radius via vectorized AABB reject."""
+    idx = get_town_map_index(town)
+    ox, oy = float(origin_xy[0]), float(origin_xy[1])
+    candidates = np.flatnonzero(
+        (idx["max_x"] >= ox - radius)
+        & (idx["min_x"] <= ox + radius)
+        & (idx["max_y"] >= oy - radius)
+        & (idx["min_y"] <= oy + radius)
+    )
+    lane_xy = idx["lane_sample_xy"]
+    return [int(i) for i in candidates if np.min(np.linalg.norm(lane_xy[i] - origin_xy, axis=-1)) < radius]
+
+
+def nearby_trigger_indices(town: dict, origin_xy: np.ndarray, world2lidar: np.ndarray):
+    """Return candidate trigger-volume indices using a safe world-XY bound for level vehicle poses."""
+    idx = get_town_map_index(town)
+    n_trig = len(idx["trig_arrs"])
+    if n_trig == 0:
+        return ()
+    # For standard level vehicle poses (|R_zz| > 0.99), world XY distance >= LiDAR XY distance minus small pitch/roll;
+    # LIDAR_RANGE=(-15,-30,15,30) has max radius sqrt(15^2+30^2)=33.54 m, so 45 m is strictly conservative.
+    if abs(float(world2lidar[2, 2])) > 0.99:
+        ox, oy = float(origin_xy[0]), float(origin_xy[1])
+        r = 45.0
+        return np.flatnonzero(
+            (idx["t_max_x"] >= ox - r)
+            & (idx["t_min_x"] <= ox + r)
+            & (idx["t_max_y"] >= oy - r)
+            & (idx["t_min_y"] <= oy + r)
+        )
+    return range(n_trig)
 
 
 class Bench2DriveSource(Dataset):
@@ -433,20 +535,26 @@ class Bench2DriveSource(Dataset):
         town = self.maps[info["town_name"]]
         world2lidar = np.asarray(info["sensors"]["LIDAR_TOP"]["world2lidar"])
         ego_xy = np.linalg.inv(world2lidar)[:2, 3]
-        near = [i for i, pts in enumerate(town["lane_sample_points"])
-                if np.min(np.linalg.norm(np.asarray(pts)[:, :2] - ego_xy, axis=-1)) < LANE_RADIUS_M]
+        town_idx = get_town_map_index(town)
+        near = near_town_lanes(town, ego_xy, LANE_RADIUS_M)
         map_types = self.map_types if map_types is None else map_types
         lines: Dict[str, List[LineString]] = {name: [] for name in map_types}
+        lane_points = town_idx["lane_points"]
+        lane_types = town["lane_types"]
+        lane_topos = town["lane_topos"]
+        lane_ids = town["lane_ids"]
         for lane_type in map_types:
             chains, ids, targets = [], [], []
-            for i in (i for i in near if town["lane_types"][i] == lane_type):
-                if lane_type == "Center":
-                    chains.append([copy.deepcopy(town["lane_points"][i])])
+            for i in near:
+                if lane_types[i] != lane_type:
                     continue
-                for target in town["lane_topos"][i]:
-                    chains.append([copy.deepcopy(town["lane_points"][i])])
-                    ids.append([copy.deepcopy(town["lane_ids"][i])])
-                    targets.append(copy.deepcopy(target))
+                if lane_type == "Center":
+                    chains.append([lane_points[i]])
+                    continue
+                for target in lane_topos[i]:
+                    chains.append([lane_points[i]])
+                    ids.append([lane_ids[i]])
+                    targets.append(target)
             if chains and lane_type != "Center":
                 chains = connect_lanes(chains, ids, targets)
             for chain in chains:
@@ -454,9 +562,14 @@ class Bench2DriveSource(Dataset):
                 inside = np.concatenate([[False], in_range(points), [False]]).astype(int)
                 starts, ends = np.where(np.diff(inside) == 1)[0], np.where(np.diff(inside) == -1)[0]
                 lines[lane_type] += [LineString(points[s:e]) for s, e in zip(starts, ends) if e - s > 1]
-        for points, kind in zip(town["trigger_volumes_points"], town["trigger_volumes_types"]):
-            points = to_lidar(points, world2lidar)
-            if kind in lines and in_range(points).all():
+        trig_arrs = town_idx["trig_arrs"]
+        trig_types = town["trigger_volumes_types"]
+        for i in nearby_trigger_indices(town, ego_xy, world2lidar):
+            kind = trig_types[i]
+            if kind not in lines:
+                continue
+            points = to_lidar(trig_arrs[i], world2lidar)
+            if in_range(points).all():
                 lines[kind].append(LineString(np.concatenate([points, points[:1]])))
         flat = [line for group in lines.values() for line in group]
         stub = flat[-1].length if flat else 0.0

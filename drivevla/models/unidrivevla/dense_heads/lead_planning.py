@@ -258,18 +258,13 @@ class LeadPlanningMixin:
     def _embed_route_flow_tokens(self, route_x_t, timestep, dtype):
         device = route_x_t.device
         proj_dtype = self.route_in_proj.weight.dtype
-        route_emb = self._apply_checkpoint(self.route_in_proj, route_x_t.to(dtype=proj_dtype))
+        route_emb = self.route_in_proj(route_x_t.to(dtype=proj_dtype))
         route_emb = route_emb.to(dtype=dtype) + self.route_step_embedding.to(dtype=dtype)
         time_emb = create_sinusoidal_pos_embedding(
             timestep, self.route_in_proj.out_features, self.min_period, self.max_period, device=device)
         fused = torch.cat((route_emb, time_emb.unsqueeze(1).expand_as(route_emb).to(dtype=dtype)), dim=-1)
-
-        def mlp_func(x):
-            x = self.route_time_mlp_in(x.to(self.route_time_mlp_in.weight.dtype))
-            x = F.silu(x)
-            return self.route_time_mlp_out(x).to(dtype=dtype)
-
-        return self._apply_checkpoint(mlp_func, fused)
+        hidden = F.silu(self.route_time_mlp_in(fused.to(self.route_time_mlp_in.weight.dtype)))
+        return self.route_time_mlp_out(hidden).to(dtype=dtype)
 
     def _lead_flow_stable_tokens(self, batch, dtype):
         status = self._lead_status_tokens(batch, dtype)
@@ -325,7 +320,7 @@ class LeadPlanningMixin:
         seg_len_sq = (seg_v * seg_v).sum(dim=-1)
         seg_len = seg_len_sq.clamp_min(1e-8).sqrt()
 
-        gt_w = gt_traj_meter.float()
+        gt_w = torch.nan_to_num(gt_traj_meter.float(), nan=0.0, posinf=0.0, neginf=0.0)
         rel = gt_w[:, :, None, :] - seg_a[:, None, :, :]
         proj_raw = (rel * seg_v[:, None, :, :]).sum(dim=-1) / seg_len_sq[:, None, :].clamp_min(1e-6)
         alpha = proj_raw.clamp(0.0, 1.0)
@@ -356,11 +351,12 @@ class LeadPlanningMixin:
         if gt_traj_mask is not None:
             mask = gt_traj_mask.squeeze(1) if gt_traj_mask.dim() == 3 and gt_traj_mask.shape[1] == 1 else gt_traj_mask
             overlap = overlap & (mask.to(device=device) > 0.5)
-        if not bool(overlap.any()):
-            return (pred_traj_meter.sum() + pred_route_meter.sum()) * 0.0
 
         clean_weight = (1.0 - time.float()).clamp(0.0, 1.0)[:, None]
-        per_point = F.smooth_l1_loss(lat_pred, lat_gt, beta=0.25, reduction="none") * clean_weight
+        # Replace masked-out lat_gt before smooth_l1_loss so autograd never sees 0 * NaN on invalid GT steps.
+        lat_gt_safe = torch.where(overlap, lat_gt, lat_pred.detach())
+        per_point = F.smooth_l1_loss(lat_pred, lat_gt_safe, beta=0.25, reduction="none") * clean_weight
+        # Branchless & NaN-safe (no GPU-CPU bool(overlap.any()) sync); returns exact 0 with zero grad when empty.
         mask_f = overlap.float()
         return (per_point * mask_f).sum() / mask_f.sum().clamp_min(1.0)
 
@@ -389,7 +385,7 @@ class LeadPlanningMixin:
     def _lead_flow_route_and_consistency_losses(
         self, route_hidden, route_x_t, route_u_t, time, gt_route, pred_traj_x0_norm, traj_deltas_raw, traj_mask,
     ):
-        route_v_pred = self._apply_checkpoint(self._project_route_output, route_hidden)
+        route_v_pred = self._project_route_output(route_hidden)
         t = time.float()
         alpha_t = 1.0 - t
         snr = (alpha_t ** 2) / (t ** 2 + 1e-8)
@@ -439,8 +435,7 @@ class LeadPlanningMixin:
         return losses
 
     def _lead_flow_zero_losses(self, suffix_out):
-        route_v = self._apply_checkpoint(
-            self._project_route_output, suffix_out[:, N_FLOW_STABLE:N_FLOW_STABLE + N_ROUTE])
+        route_v = self._project_route_output(suffix_out[:, N_FLOW_STABLE:N_FLOW_STABLE + N_ROUTE])
         speed_dtype = self.target_speed_out_proj[0].weight.dtype
         speed_logits = self.target_speed_out_proj(suffix_out[:, N_STATUS].to(speed_dtype)).float()
         zero = route_v.sum() * 0.0 + speed_logits.sum() * 0.0

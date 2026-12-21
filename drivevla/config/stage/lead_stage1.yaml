@@ -23,5 +23,5 @@ dataloader:
   params:
     batch_size: 16
     num_workers: 2
-    pin_memory: false
-    persistent_workers: false
+    pin_memory: true
+    persistent_workers: true

@@ -2,6 +2,7 @@
 
 import bisect
 import json
+import os
 import pickle
 import sys
 from collections import OrderedDict
@@ -10,7 +11,14 @@ from pathlib import Path
 import cv2
 import numpy as np
 
-from drivevla.data.bench2drive import connect_lanes, in_range, to_lidar
+from drivevla.data.bench2drive import (
+    connect_lanes,
+    get_town_map_index,
+    in_range,
+    near_town_lanes,
+    nearby_trigger_indices,
+    to_lidar,
+)
 
 
 from drivevla.data.lead_contract import COMMANDS, LIDAR_TO_EGO, MAP_TYPES, NAV_FIELDS, VIEWS, lead_camera
@@ -88,7 +96,8 @@ class Infos:
             if len(rows) != int(spec["length"]):
                 raise ValueError(f"incorrect length in LEAD shard {spec['file']}")
             self.cache[shard] = rows
-            if len(self.cache) > 8:
+            max_cached = max(1, int(os.environ.get("LEAD_INFO_SHARD_CACHE_SIZE", "32")))
+            if len(self.cache) > max_cached:
                 self.cache.popitem(last=False)
         self.cache.move_to_end(shard)
         return self.cache[shard][index - (self.ends[shard - 1] if shard else 0)]
@@ -96,21 +105,25 @@ class Infos:
 
 def _map_lines(town, world2lidar):
     origin = np.linalg.inv(world2lidar)[:2, 3]
-    near = [i for i, points in enumerate(town["lane_sample_points"])
-            if np.min(np.linalg.norm(np.asarray(points)[:, :2] - origin, axis=-1)) < 50]
+    town_idx = get_town_map_index(town)
+    near = near_town_lanes(town, origin, 50.0)
+    lane_points = town_idx["lane_points"]
+    lane_types = town["lane_types"]
+    lane_topos = town["lane_topos"]
+    lane_ids = town["lane_ids"]
     lines = []
     for kind in MAP_TYPES:
         chains, ids, targets = [], [], []
         for i in near:
-            if town["lane_types"][i] != kind:
+            if lane_types[i] != kind:
                 continue
-            points = np.asarray(town["lane_points"][i])
+            points = lane_points[i]
             if kind == "Center":
                 chains.append([points])
             else:
-                for target in town["lane_topos"][i]:
+                for target in lane_topos[i]:
                     chains.append([points])
-                    ids.append([town["lane_ids"][i]])
+                    ids.append([lane_ids[i]])
                     targets.append(target)
         if chains and kind != "Center":
             chains = connect_lanes(chains, ids, targets)
@@ -119,9 +132,13 @@ def _map_lines(town, world2lidar):
             edge = np.diff(np.r_[False, in_range(xy), False].astype(np.int8))
             lines.extend((kind, xy[a:b]) for a, b in zip(np.flatnonzero(edge == 1), np.flatnonzero(edge == -1))
                          if b - a > 1)
-    for points, kind in zip(town["trigger_volumes_points"], town["trigger_volumes_types"]):
-        if kind in MAP_TYPES and len(points) > 1:
-            xy = to_lidar(np.asarray(points), world2lidar)
+    trig_arrs = town_idx["trig_arrs"]
+    trig_types = town["trigger_volumes_types"]
+    for i in nearby_trigger_indices(town, origin, world2lidar):
+        kind = trig_types[i]
+        pts = trig_arrs[i]
+        if kind in MAP_TYPES and len(pts) > 1:
+            xy = to_lidar(pts, world2lidar)
             if in_range(xy).all():
                 lines.append((kind, np.r_[xy, xy[:1]]))
     return lines
@@ -190,7 +207,8 @@ class LeadInfosDataset:
         cameras = []
         for i, (view, key) in enumerate(zip(VIEWS, sorted(calib, key=int))):
             cal = calib[key]
-            pixels = np.ascontiguousarray(strip[:, 384 * i:384 * (i + 1), ::-1])
+            # Zero-copy RGB view; _load_bgr_view reverses back to BGR directly into the preallocated batch buffer.
+            pixels = strip[:, 384 * i:384 * (i + 1), ::-1]
             cameras.append(lead_camera(view, pixels, cal["pos"], cal["rot"][2], cal["fov"]))
         command = np.asarray(row["gt_ego_fut_cmd"], dtype=np.float32)
         if (command.shape != (6,) or not np.isin(command, [0, 1]).all() or command.sum() != 1):
