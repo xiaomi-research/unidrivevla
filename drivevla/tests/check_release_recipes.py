@@ -28,8 +28,8 @@ def expect(cfg, path, value, label):
         raise SystemExit(f"{label}: {path} is {got}, expected {value}")
 
 
-def respect(beta, layers, targets):
-    return {"type": "wasp", "rank": 64, "alpha": 128, "top_k": 16, "beta": beta,
+def respect(beta, layers, targets, rank=64, alpha=128):
+    return {"type": "wasp", "rank": rank, "alpha": alpha, "top_k": 16, "beta": beta,
             "dropout": 0.0, "eps": 1e-6, "expected_num_layers": layers, "target_modules": targets}
 
 
@@ -145,6 +145,26 @@ def main():
     for path in ("agent.visual_wasp", "agent.visual_lora", "agent.llm_wasp"):
         expect(stage3, path, stage2["agent"][path.split(".")[1]], "nusc_2b_stage3")
     print("ok nusc_2b_stage3 inherits adapters and Stage-2 schedule")
+
+    check_nusc("nusc_8b_stage2", epochs=20, lr=2e-4, warmup=125, motion=False, ego=False, proj_r=128,
+               proj_alpha=256, visual=respect(0.005, 108, VIS, rank=128, alpha=256),
+               llm=respect(0.003, 252, LLM, rank=128, alpha=256), batch=2,
+               variant="8b", grad_clip=1.0, official_command_text=False)
+    stage2_8b = recipe("nuscenes", "nusc_8b_stage2")
+    stage3_8b = recipe("nuscenes", "nusc_8b_stage3")
+    expect(stage3_8b, "agent.vlm_variant", "8b", "nusc_8b_stage3")
+    expect(stage3_8b, "agent.train_vlm", False, "nusc_8b_stage3")
+    expect(stage3_8b, "agent.with_motion", True, "nusc_8b_stage3")
+    expect(stage3_8b, "agent.checkpoint_transition", "nusc_8b_stage2_to_stage3", "nusc_8b_stage3")
+    expect(stage3_8b, "agent.lr", 1.0e-4, "nusc_8b_stage3")
+    expect(stage3_8b, "train.max_epochs", 15, "nusc_8b_stage3")
+    expect(stage3_8b, "dataloader.params.batch_size", 2, "nusc_8b_stage3")
+    expect(stage3_8b, "profile.inference_attn_impl", "sdpa", "nusc_8b_stage3")
+    expect(stage3_8b, "profile.motion_anchor_encoder", "MotionAnchorSineEncoder", "nusc_8b_stage3")
+    expect(stage3_8b, "evaluator.name", "nuscenes_official_motion", "nusc_8b_stage3")
+    for path in ("agent.visual_wasp", "agent.visual_lora", "agent.llm_wasp"):
+        expect(stage3_8b, path, stage2_8b["agent"][path.split(".")[1]], "nusc_8b_stage3")
+    print("ok nusc_8b_stage2 and nusc_8b_stage3")
 
     lead = recipe("lead", "lead_stage1")
     lead_motion = recipe("lead", "lead_stage2")

@@ -755,7 +755,7 @@ $PY -B $CHECKER --root $BUNDLE --native-anchors $ANCHORS --vqa-image $IMAGE \
 
 ## 配置开关
 
-- `data=navsim|nuscenes|b2d|multidomain|physicalai|lead`，`stage=stage1|stage2|nusc_2b_stage2|nusc_2b_stage3|lead_stage1|lead_stage2|lead_stage3`。`DATA=multidomain` 启动器会自动选 `agent=multidomain`。直接调用 `train.py` 时需要指定该 agent。
+- `data=navsim|nuscenes|b2d|multidomain|physicalai|lead`，`stage=stage1|stage2|nusc_2b_stage2|nusc_2b_stage3|nusc_8b_stage2|nusc_8b_stage3|lead_stage1|lead_stage2|lead_stage3`。`DATA=multidomain` 启动器会自动选 `agent=multidomain`。直接调用 `train.py` 时需要指定该 agent。
 - `agent.train_vlm`：stage 1 为 true（视觉塔 + LoRA）。stage 2 为 false。
 - `agent.with_motion`：stage 2 为 true。
 - `profile.ar_loss_weight`：main nuScenes `0.1`、main Bench2Drive `1.0`；旧 `b2d_ego` checkpoint profile 保持 `0.1`。`profile.enable_knowledge_insulation` 是另一项显式开关，不会随该权重默认开启。

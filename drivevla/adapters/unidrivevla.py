@@ -965,6 +965,10 @@ def _checkpoint_model_state(checkpoint):
 
 
 _STAGE3_CHECKPOINT_TRANSITION = "nusc_2b_stage2_to_stage3"
+_STAGE3_CHECKPOINT_TRANSITIONS = {
+    "nusc_2b_stage2_to_stage3": "2b",
+    "nusc_8b_stage2_to_stage3": "8b",
+}
 
 
 def _plain_config_value(value):
@@ -989,19 +993,21 @@ def _validate_stage3_checkpoint_config(policy, checkpoint, source_motion, strict
     transition = getattr(policy, "checkpoint_transition", None)
     if transition is None:
         return
-    if transition != _STAGE3_CHECKPOINT_TRANSITION:
+    if transition not in _STAGE3_CHECKPOINT_TRANSITIONS:
         raise ValueError(f"unknown checkpoint_transition {transition!r}")
     profile = policy.profile
     options = getattr(policy, "_checkpoint_stage3_options", {})
+    expected_variant = _STAGE3_CHECKPOINT_TRANSITIONS[transition]
     if (profile.name != "nuscenes" or profile.frame != "lidar" or not policy.with_motion
             or policy.train_vlm or policy.lr != 1e-4 or policy.coc_language_prompt
             or policy.coc_language_loss_weight != 0.0 or policy.coc_jsonl_path
             or policy.coc_planning_loss_weight != 0.0 or profile.prefix_max_len != 3840
             or profile.official_attention_mask or profile.official_command_text or not profile.lr_microstep
             or options.get("attn_implementation") != "sdpa"
+            or options.get("vlm_variant", "2b") != expected_variant
             or profile.motion_anchor_encoder != "MotionAnchorSineEncoder"):
-        raise ValueError("nusc_2b_stage2_to_stage3 requires the frozen nuScenes Stage3 recipe, motion encoder, "
-                         "and CoC disabled")
+        raise ValueError(f"{transition} requires the frozen nuScenes Stage3 recipe ({expected_variant}), "
+                         "motion encoder, and CoC disabled")
     saved_agent = checkpoint.get("agent_config") if isinstance(checkpoint, dict) else None
     if source_motion and not strict:
         raise ValueError("the dedicated Stage2-to-Stage3 training initializer expects a motion-free Stage2 checkpoint; "
@@ -1028,6 +1034,8 @@ def _validate_stage3_checkpoint_config(policy, checkpoint, source_motion, strict
             continue  # the path may move; Stage3's anchor files still need the verified same baseline contents
         if name == "inference_attn_impl":
             continue  # a validated decoding backend neither changes weights nor participates in joint training
+        if name == "vision_chunk_size":
+            continue  # ViT micro-chunking is a runtime memory/speed knob and does not change weights or math
         if name == "compile_feature_fusion" and name not in source_profile_cfg:
             continue  # older native Stage2/3 exports can initialize the corrected execution path
         if name == "motion_anchor_encoder":
@@ -1069,8 +1077,9 @@ def _validate_stage3_checkpoint_config(policy, checkpoint, source_motion, strict
         "gradient_checkpointing", "attn_implementation", "canbus_sft_prompt",
         "lora", "visual_lora", "visual_wasp", "llm_wasp", "visual_projector_wasp",
     ]
-    # infer.py/serve.py deliberately turn activation checkpointing off for a strict live evaluation.
-    if strict and source_motion:
+    # infer.py/serve.py and frozen-VLM Stage 3 training may turn activation checkpointing off for speed without
+    # changing model weights or adapter layout.
+    if (strict and source_motion) or not policy.train_vlm:
         same_agent_fields.remove("gradient_checkpointing")
     for name in same_agent_fields:
         expected = _plain_config_value(options.get(name))
@@ -1148,7 +1157,7 @@ class UniDriveVLAPolicy(nn.Module):
         self.checkpoint_path = checkpoint_path
         if checkpoint_frame not in (None, "ego", "lidar"):
             raise ValueError("checkpoint_frame must be null, 'ego', or 'lidar'")
-        if checkpoint_transition not in (None, _STAGE3_CHECKPOINT_TRANSITION):
+        if checkpoint_transition not in (None, *_STAGE3_CHECKPOINT_TRANSITIONS):
             raise ValueError(f"unsupported checkpoint_transition {checkpoint_transition!r}")
         self.checkpoint_frame = checkpoint_frame
         self.checkpoint_transition = checkpoint_transition

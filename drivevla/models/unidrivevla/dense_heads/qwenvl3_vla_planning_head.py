@@ -2764,13 +2764,13 @@ class QwenVL3APlanningHead(LeadPlanningMixin, nn.Module):
 
         if self.enable_traj_ar and self.train_vlm:
             stats["loss_traj_ar"] = loss_traj_ar
-        if self._wasp_loss_weight > 0:
+        if self.train_vlm and self._wasp_loss_weight > 0:
             from .wasp import compute_wasp_regularization
             language_wasp = compute_wasp_regularization(self.qwen3_vl_with_expert.qwen3_vl.model.language_model)
             if language_wasp is None:
                 raise RuntimeError("LLM peft_cfg uses WASP but no WASPLinear layers exist.")
             stats["loss_wasp"] = self._wasp_loss_weight * language_wasp
-        if self._visual_wasp_loss_weight > 0:
+        if self.train_vlm and self._visual_wasp_loss_weight > 0:
             visual_wasp = self.qwen3_vl_with_expert.visual_wasp_regularization()
             if visual_wasp is None:
                 raise RuntimeError("visual_wasp_cfg is enabled but no encoder WASPLinear layers exist.")

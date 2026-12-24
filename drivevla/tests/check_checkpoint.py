@@ -355,6 +355,28 @@ def check_stage3_checkpoint_config_contract(root):
     _validate_stage3_checkpoint_config(target, {"agent_config": source_agent}, source_motion=False)
     check(True, "Stage3 continuation permits only the recorded motion/encoder, CoC-off, freeze, and LR transition")
 
+    # Frozen-VLM Stage 3 may turn off gradient_checkpointing or vary vision_chunk_size without altering weights,
+    # and the 8B Stage2->Stage3 transition enforces vlm_variant='8b'.
+    fast_target_profile = deepcopy(target_profile)
+    fast_target_profile.vision_chunk_size = 12
+    fast_target = SimpleNamespace(
+        checkpoint_transition="nusc_2b_stage2_to_stage3", profile=fast_target_profile,
+        train_vlm=False, with_motion=True, lr=1.0e-4, coc_language_prompt=False,
+        coc_language_loss_weight=0.0, coc_jsonl_path="", coc_planning_loss_weight=0.0,
+        _checkpoint_stage3_options={**options, "gradient_checkpointing": False},
+    )
+    _validate_stage3_checkpoint_config(fast_target, {"agent_config": source_agent}, source_motion=False)
+    source_8b = deepcopy(source_agent)
+    source_8b["vlm_variant"] = "8b"
+    target_8b = SimpleNamespace(
+        checkpoint_transition="nusc_8b_stage2_to_stage3", profile=fast_target_profile,
+        train_vlm=False, with_motion=True, lr=1.0e-4, coc_language_prompt=False,
+        coc_language_loss_weight=0.0, coc_jsonl_path="", coc_planning_loss_weight=0.0,
+        _checkpoint_stage3_options={**options, "vlm_variant": "8b", "gradient_checkpointing": False},
+    )
+    _validate_stage3_checkpoint_config(target_8b, {"agent_config": source_8b}, source_motion=False)
+    check(True, "Stage3 continuation supports 8B CoC+WASP and frozen-VLM runtime GC/chunk overrides")
+
     # Exercise the same contract through the actual initialize() entry point, not only the validator helper.
     source_native_profile = deepcopy(target_profile)
     source_native_profile.motion_anchor_encoder = None

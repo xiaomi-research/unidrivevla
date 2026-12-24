@@ -134,14 +134,14 @@ def load_checkpoint_agent_config(checkpoint):
     if (isinstance(profile, dict)
             and profile.get("name") == "nuscenes" and profile.get("frame") == "lidar"
             and profile.get("prefix_max_len") == 3840 and len(profile.get("status_layout") or ()) == 10
-            and metadata.get("vlm_variant") == "2b" and options.get("canbus_sft_prompt") is False
+            and metadata.get("vlm_variant") in ("2b", "8b") and options.get("canbus_sft_prompt") is False
             and metadata.get("llm_wasp") and metadata.get("visual_wasp")):
         if metadata.get("with_motion") is False and options.get("coc_language_prompt") is True:
             profile.setdefault("inference_attn_impl", "eager")
             profile.setdefault("compile_feature_fusion", True)
             profile.setdefault("perception_first_token_boundary", False)
         elif (metadata.get("with_motion") is True
-              and metadata.get("checkpoint_transition") == "nusc_2b_stage2_to_stage3"):
+              and metadata.get("checkpoint_transition") in ("nusc_2b_stage2_to_stage3", "nusc_8b_stage2_to_stage3")):
             profile.setdefault("compile_feature_fusion", True)
             profile.setdefault("perception_first_token_boundary", False)
     return metadata
